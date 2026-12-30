@@ -19,14 +19,21 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn open(replay: Option<&Path>, io_enabled: bool, workers: usize) -> io::Result<Self> {
+    pub fn open(
+        replay: Option<&Path>,
+        io_enabled: bool,
+        workers: usize,
+        fresh: bool,
+    ) -> io::Result<Self> {
         match replay {
             Some(path) => Ok(Self::Replay(Replay {
                 file: BufReader::new(File::open(path)?),
                 line: String::new(),
                 number: 0,
             })),
-            None => Ok(Self::Live(Box::new(Scanner::new(io_enabled, workers)?))),
+            None => Ok(Self::Live(Box::new(Scanner::new(
+                io_enabled, workers, fresh,
+            )?))),
         }
     }
 
@@ -135,7 +142,7 @@ mod tests {
         writer.append(&frame).unwrap();
         drop(writer);
         assert!(Recorder::create(&path).is_err());
-        let mut source = Source::open(Some(&path), false, 1).unwrap();
+        let mut source = Source::open(Some(&path), false, 1, false).unwrap();
         let first = source.next(&Request::default()).unwrap().unwrap();
         assert_eq!(first.processes[0].pid, 2);
         assert_eq!(first.by_pid(10).unwrap().name, "�[H");
@@ -156,7 +163,7 @@ mod tests {
             serde_json::to_string(&fixture(&[(1, 0), (1, 1)])).unwrap(),
         ] {
             std::fs::write(&path, text).unwrap();
-            let mut source = Source::open(Some(&path), false, 1).unwrap();
+            let mut source = Source::open(Some(&path), false, 1, false).unwrap();
             assert!(source.next(&Request::default()).is_err());
         }
     }

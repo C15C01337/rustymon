@@ -49,7 +49,7 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn new(io_enabled: bool, _readers: usize) -> io::Result<Self> {
+    pub fn new(io_enabled: bool, _readers: usize, _fresh: bool) -> io::Result<Self> {
         // SAFETY: this API takes only a documented processor group identifier.
         let cores = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
         if cores == 0 {
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn native_query_matches_this_process() {
-        let mut collector = Collector::new(true, 1).unwrap();
+        let mut collector = Collector::new(true, 1, false).unwrap();
         let sample = collector.sample(Some(std::process::id())).unwrap();
         let p = sample
             .processes

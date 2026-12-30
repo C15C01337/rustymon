@@ -9,7 +9,7 @@ use crate::{
     capture::{Recorder, Source},
     filter::{Filter, Watch},
     format::{age, bytes, delta, percent, rate, utc},
-    model::{Event, Frame, Process},
+    model::{Event, Frame, Host, Platform, Process, ThreadGroup},
     scanner::{Request, Scanner},
     ui,
     view::{Sort, View},
@@ -49,6 +49,9 @@ pub struct Args {
     /// Inspect one PID's threads, with CPU rates, in the TUI or batch output
     #[arg(long, value_name = "PID", conflicts_with = "events", value_parser = clap::value_parser!(u32).range(1..))]
     pub threads: Option<u32>,
+    /// Recheck cached metadata on every scan, including Linux zombie counters
+    #[arg(long, conflicts_with = "replay")]
+    pub fresh: bool,
     /// Disable per-process I/O sampling
     #[arg(long, conflicts_with = "replay")]
     pub no_io: bool,
@@ -105,7 +108,7 @@ impl Args {
         let filter = Filter::parse(&self.filter)
             .map_err(|s| io::Error::new(io::ErrorKind::InvalidInput, s))?;
         if let Some(n) = self.bench {
-            return benchmark(n, !self.no_io, workers, self.json);
+            return benchmark(n, !self.no_io, workers, self.fresh, self.json);
         }
         let view = View {
             filter,
@@ -114,7 +117,7 @@ impl Args {
             tree: self.tree,
             ..View::default()
         };
-        let source = Source::open(self.replay.as_deref(), !self.no_io, workers)?;
+        let source = Source::open(self.replay.as_deref(), !self.no_io, workers, self.fresh)?;
         let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
         let batch = self.once
             || self.json
@@ -183,17 +186,13 @@ impl Args {
                         .matches(&e.process, Some(e.kind), e.process.rss_delta)
             })
         };
-        let mut rows = if self.events {
+        let rows = if self.events {
             Vec::new()
         } else {
-            view.rows(frame, None)
+            view.select(frame, None, self.threads, limit)
         };
-        if let Some(pid) = self.threads {
-            rows.retain(|r| frame.processes[r.index].pid == pid);
-        }
         let thread_sample = frame.thread_sample.as_ref().filter(|group| {
             rows.iter()
-                .take(limit)
                 .any(|r| group.belongs_to(&frame.processes[r.index]))
         });
         if self.json {
@@ -215,22 +214,30 @@ impl Args {
                     writeln!(out)?;
                 }
             } else {
-                let mut result = Frame {
+                #[derive(serde::Serialize)]
+                struct Snapshot<'a> {
+                    version: u8,
+                    platform: Platform,
+                    timestamp_ms: u64,
+                    scan_us: u64,
+                    interval_ms: u64,
+                    host: &'a Host,
+                    processes: Vec<&'a Process>,
+                    events: Vec<&'a Event>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    thread_sample: Option<&'a ThreadGroup>,
+                }
+                let result = Snapshot {
                     version: frame.version,
                     platform: frame.platform,
                     timestamp_ms: frame.timestamp_ms,
                     scan_us: frame.scan_us,
                     interval_ms: frame.interval_ms,
-                    host: frame.host.clone(),
-                    processes: Vec::with_capacity(limit.min(rows.len())),
-                    events: events().take(limit).cloned().collect(),
-                    thread_sample: thread_sample.cloned(),
+                    host: &frame.host,
+                    processes: rows.iter().map(|r| &frame.processes[r.index]).collect(),
+                    events: events().take(limit).collect(),
+                    thread_sample,
                 };
-                result.processes.extend(
-                    rows.iter()
-                        .take(limit)
-                        .map(|r| frame.processes[r.index].clone()),
-                );
                 serde_json::to_writer(&mut *out, &result)?;
                 writeln!(out)?;
             }
@@ -256,7 +263,7 @@ impl Args {
             percent(frame.host.cpu_percent),
             bytes(frame.host.memory_used),
             bytes(frame.host.memory_total),
-            rows.len().min(limit),
+            rows.len(),
             frame.processes.len(),
             frame.scan_us as f64 / 1000.0
         )?;
@@ -265,7 +272,7 @@ impl Args {
             "{:>8} {:>8} S {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7}  PROCESS",
             "PID", "PPID", "CPU%", "RSS", "ΔRSS", "READ/s", "WRITE/s", "THR", "AGE"
         )?;
-        for row in rows.iter().take(limit) {
+        for row in &rows {
             print_process(out, &frame.processes[row.index], row.depth)?;
         }
         if let Some(group) = thread_sample {
@@ -314,8 +321,8 @@ fn print_process(out: &mut impl Write, p: &Process, depth: usize) -> io::Result<
     )
 }
 
-fn benchmark(n: u32, io_enabled: bool, workers: usize, json: bool) -> io::Result<()> {
-    let mut scanner = Scanner::new(io_enabled, workers)?;
+fn benchmark(n: u32, io_enabled: bool, workers: usize, fresh: bool, json: bool) -> io::Result<()> {
+    let mut scanner = Scanner::new(io_enabled, workers, fresh)?;
     #[cfg(target_os = "linux")]
     let workers = scanner.reader_count();
     let start = Instant::now();
@@ -324,18 +331,21 @@ fn benchmark(n: u32, io_enabled: bool, workers: usize, json: bool) -> io::Result
     let mut times = Vec::with_capacity(n as usize);
     let mut total_processes = 0_u64;
     let mut skipped = 0_u64;
+    let mut cached_exits = 0_u64;
     for _ in 0..n {
         let start = Instant::now();
         let frame = scanner.next(&Request::default())?;
         times.push(start.elapsed().as_secs_f64() * 1e6);
         total_processes += frame.processes.len() as u64;
         skipped += u64::from(frame.host.skipped);
+        cached_exits += u64::from(frame.host.cached_exits);
     }
     times.sort_unstable_by(f64::total_cmp);
     let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
     let (p50, p95, p99) = (percentile(50usize), percentile(95), percentile(99));
     let avg_us = times.iter().sum::<f64>() / f64::from(n);
     let avg_processes = total_processes as f64 / f64::from(n);
+    let avg_cached = cached_exits as f64 / f64::from(n);
     let mut out = io::stdout().lock();
     if json {
         writeln!(
@@ -343,14 +353,14 @@ fn benchmark(n: u32, io_enabled: bool, workers: usize, json: bool) -> io::Result
             "{}",
             serde_json::json!({
                 "scans":n, "workers": workers, "io_enabled":io_enabled, "mean_processes":avg_processes,
-                "skipped":skipped, "cold_us":cold_us, "mean_us":avg_us, "p50_us":p50,
+                "skipped":skipped, "mean_cached_exits":avg_cached, "fresh":fresh, "cold_us":cold_us, "mean_us":avg_us, "p50_us":p50,
                 "p95_us":p95, "p99_us":p99
             })
         )
     } else {
         writeln!(
             out,
-            "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan  |  I/O {}  |  {skipped} skipped",
+            "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan ({avg_cached:.1} cached exits)  |  I/O {}  |  {skipped} skipped",
             if io_enabled { "on" } else { "off" }
         )?;
         writeln!(

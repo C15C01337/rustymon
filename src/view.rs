@@ -121,10 +121,26 @@ pub struct View {
 
 impl View {
     pub fn rows(&self, frame: &Frame, baseline: Option<&Frame>) -> Vec<Row> {
+        self.select(frame, baseline, None, usize::MAX)
+    }
+
+    pub fn select(
+        &self,
+        frame: &Frame,
+        baseline: Option<&Frame>,
+        only_pid: Option<u32>,
+        limit: usize,
+    ) -> Vec<Row> {
         let scope = self.root.map(|key| subtree(frame, key));
-        let mut rows = Vec::with_capacity(frame.processes.len());
+        let mut rows = Vec::with_capacity(if only_pid.is_some() {
+            1
+        } else {
+            frame.processes.len()
+        });
         for (index, p) in frame.processes.iter().enumerate() {
-            if scope.as_ref().is_some_and(|mask| !mask[index]) {
+            if only_pid.is_some_and(|pid| pid != p.pid)
+                || scope.as_ref().is_some_and(|mask| !mask[index])
+            {
                 continue;
             }
             let growth = if let Some(base) = baseline {
@@ -140,18 +156,25 @@ impl View {
                 });
             }
         }
-        rows.sort_unstable_by(|a, b| {
+        let order = |a: &Row, b: &Row| {
             let pa = &frame.processes[a.index];
             let pb = &frame.processes[b.index];
             self.sort
                 .compare(pa, pb, a.growth, b.growth, self.reverse)
                 .then_with(|| pa.pid.cmp(&pb.pid))
-        });
-        if self.tree {
-            self.tree_rows(frame, &rows)
-        } else {
-            rows
+        };
+        // The tree needs every ancestor before clipping. A flat top-k only
+        // needs a linear partition followed by a sort of the visible prefix.
+        if !self.tree && rows.len() > limit {
+            rows.select_nth_unstable_by(limit, order);
+            rows.truncate(limit);
         }
+        rows.sort_unstable_by(order);
+        if self.tree {
+            rows = self.tree_rows(frame, &rows);
+            rows.truncate(limit);
+        }
+        rows
     }
 
     fn tree_rows(&self, frame: &Frame, rows: &[Row]) -> Vec<Row> {
@@ -243,6 +266,28 @@ fn subtree(frame: &Frame, root: Key) -> Vec<bool> {
 mod tests {
     use super::*;
     use crate::model::fixture;
+
+    #[test]
+    fn partial_sort_matches_full_presentation_including_ties_and_tree_order() {
+        let mut frame = fixture(&(1..=300).map(|pid| (pid, pid / 2)).collect::<Vec<_>>());
+        for p in &mut frame.processes {
+            p.cpu_percent = (p.pid % 7 != 0).then_some((p.pid % 5) as f32);
+        }
+        for tree in [true, false] {
+            for reverse in [true, false] {
+                let view = View {
+                    tree,
+                    reverse,
+                    ..View::default()
+                };
+                let indices =
+                    |rows: Vec<Row>| rows.into_iter().map(|row| row.index).collect::<Vec<_>>();
+                let expected = indices(view.rows(&frame, None));
+                assert_eq!(indices(view.select(&frame, None, None, 25)), expected[..25]);
+                assert_eq!(indices(view.select(&frame, None, Some(27), 1)), [26]);
+            }
+        }
+    }
 
     #[test]
     fn subtree_survives_filters_and_never_follows_reused_parent_ids() {

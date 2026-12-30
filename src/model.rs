@@ -175,6 +175,9 @@ pub struct Host {
     pub memory_total: u64,
     pub uptime_secs: u64,
     pub skipped: u32,
+    /// Finished tasks reused after validating the process and parent directories.
+    #[serde(default)]
+    pub cached_exits: u32,
     pub io_enabled: bool,
 }
 

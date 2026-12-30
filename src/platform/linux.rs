@@ -6,8 +6,10 @@ use std::{
     str::FromStr,
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use rustix::fs::RawDir;
 
 use super::{CpuTime, Details, Sample, changed_process};
 use crate::model::{Io, Key, Process, State, Thread, ThreadGroup, clean};
@@ -16,6 +18,48 @@ pub struct Collector {
     local: Reader,
     pids: Vec<u32>,
     workers: Vec<Worker>,
+    dir_buffer: Vec<u8>,
+    directory: Vec<(u32, u64)>,
+    finished: HashMap<u32, Finished>,
+    fresh: bool,
+}
+
+// A single-thread zombie cannot run again. Reuse only its terminal reading
+// while both procfs directory identities remain unchanged. Recheck the stat
+// file periodically as a backstop for reparenting or an unexpected inode alias.
+struct Finished {
+    data: Process,
+    inode: u64,
+    parent_inode: u64,
+    until: Instant,
+}
+
+fn inode_of(directory: &[(u32, u64)], pid: u32) -> Option<u64> {
+    let i = directory.binary_search_by_key(&pid, |&(id, _)| id).ok()?;
+    let ino = directory[i].1;
+    (ino > 1).then_some(ino)
+}
+
+impl Finished {
+    fn new(p: &Process, directory: &[(u32, u64)], now: Instant) -> Option<Self> {
+        if p.state != State::Zombie || p.threads != 1 || p.ppid == 0 {
+            return None;
+        }
+        // Stagger revalidation across refreshes. Never extend it on a cache hit.
+        let delay = 1_000 + u64::from(p.pid.wrapping_mul(2654435761) % 1_001);
+        Some(Self {
+            data: p.clone(),
+            inode: inode_of(directory, p.pid)?,
+            parent_inode: inode_of(directory, p.ppid)?,
+            until: now + Duration::from_millis(delay),
+        })
+    }
+
+    fn valid(&self, directory: &[(u32, u64)], now: Instant) -> bool {
+        self.until > now
+            && inode_of(directory, self.data.pid) == Some(self.inode)
+            && inode_of(directory, self.data.ppid) == Some(self.parent_inode)
+    }
 }
 
 // A PID always goes to the same reader, which owns its files. No locks or
@@ -38,7 +82,7 @@ struct Entry {
 }
 
 impl Collector {
-    pub fn new(io_enabled: bool, readers: usize) -> io::Result<Self> {
+    pub fn new(io_enabled: bool, readers: usize, fresh: bool) -> io::Result<Self> {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -74,6 +118,10 @@ impl Collector {
             local: reader(),
             pids: Vec::new(),
             workers,
+            dir_buffer: Vec::with_capacity(32 * 1024),
+            directory: Vec::new(),
+            finished: HashMap::new(),
+            fresh,
         })
     }
 
@@ -106,29 +154,63 @@ impl Collector {
         for worker in &mut self.workers {
             worker.batch.pids.clear();
         }
-        let mut count = 0;
-        for entry in fs::read_dir("/proc")? {
-            let name = entry?.file_name();
-            let Some(pid) = parse_num::<u32>(name.as_encoded_bytes()) else {
+        // getdents into one reused buffer. Borrow PID bytes directly and keep
+        // the directory inode from that same enumeration, without stat calls.
+        self.directory.clear();
+        {
+            let mut dir = RawDir::new(File::open("/proc")?, self.dir_buffer.spare_capacity_mut());
+            while let Some(item) = dir.next() {
+                let entry = item?;
+                if let Some(pid) = parse_num::<u32>(entry.file_name().to_bytes()) {
+                    self.directory.push((pid, entry.ino()));
+                }
+            }
+        }
+        if !self.directory.is_sorted_by_key(|pair| pair.0) {
+            self.directory.sort_unstable_by_key(|pair| pair.0);
+        }
+        self.directory.dedup_by_key(|pair| pair.0);
+        let count = self.directory.len();
+        sample.processes.reserve_exact(count);
+        let now = Instant::now();
+        if !self.finished.is_empty() {
+            self.finished
+                .retain(|_, row| row.valid(&self.directory, now));
+        }
+        for &(pid, _) in &self.directory {
+            if let Some(row) = self.finished.get(&pid) {
+                let mut p = row.data.clone();
+                p.observed_at = Some(now);
+                sample.processes.push(p);
                 continue;
-            };
+            }
             let slot = pid as usize % readers;
             if slot == 0 {
                 self.pids.push(pid);
             } else {
                 self.workers[slot - 1].batch.pids.push(pid);
             }
-            count += 1;
         }
+        let reused = sample.processes.len();
+        sample.host.cached_exits = reused as u32;
         for worker in &mut self.workers {
             worker.submit()?;
         }
-        sample.processes.reserve_exact(count);
         self.local.scan(&self.pids, &mut sample.processes);
         for worker in &mut self.workers {
             worker.collect(&mut sample.processes)?;
         }
         sample.host.skipped = (count - sample.processes.len()) as u32;
+        if !self.fresh {
+            for p in &sample.processes[reused..] {
+                if self.finished.len() >= 4096 {
+                    break;
+                }
+                if let Some(row) = Finished::new(p, &self.directory, now) {
+                    self.finished.insert(p.pid, row);
+                }
+            }
+        }
         for p in &mut sample.processes {
             p.age_secs =
                 (uptime - p.start_id as f64 / self.local.clock_ticks as f64).max(0.0) as u64;
@@ -496,8 +578,33 @@ mod tests {
     }
 
     #[test]
+    fn terminal_readings_expire_and_check_both_inodes() {
+        let directory = [(1, 11), (2, 22)];
+        let now = Instant::now();
+        let mut p = Process {
+            pid: 2,
+            ppid: 1,
+            threads: 1,
+            state: State::Sleeping,
+            ..Process::default()
+        };
+        assert!(Finished::new(&p, &directory, now).is_none());
+        p.state = State::Zombie;
+        p.threads = 2;
+        assert!(Finished::new(&p, &directory, now).is_none());
+        p.threads = 1;
+        let row = Finished::new(&p, &directory, now).unwrap();
+        assert!(row.valid(&directory, now));
+        assert!(!row.valid(&directory, now + Duration::from_secs(2)));
+        assert!(!row.valid(&[(1, 11)], now));
+        assert!(!row.valid(&[(1, 11), (2, 222)], now));
+        assert!(!row.valid(&[(1, 111), (2, 22)], now));
+        assert!(Finished::new(&p, &[(1, 11), (2, 1)], now).is_none());
+    }
+
+    #[test]
     fn uncached_collection_has_the_same_identity() {
-        let mut collector = Collector::new(false, 1).unwrap().local;
+        let mut collector = Collector::new(false, 1, false).unwrap().local;
         let pid = std::process::id();
         let p = collector.process(pid, &mut [0; 4096]).unwrap();
         assert_eq!(p.pid, pid);

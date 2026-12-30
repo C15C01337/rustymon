@@ -20,6 +20,7 @@ unicode-width = "0.2"
 # retries a zero-byte terminal read indefinitely after a PTY hangup.
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 signal-hook = "0.3.18"
 
 [target.'cfg(windows)'.dependencies]

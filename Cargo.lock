@@ -717,6 +717,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

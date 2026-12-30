@@ -31,9 +31,9 @@ impl Scanner {
         self.collector.reader_count()
     }
 
-    pub fn new(io_enabled: bool, workers: usize) -> io::Result<Self> {
+    pub fn new(io_enabled: bool, workers: usize, fresh: bool) -> io::Result<Self> {
         Ok(Self {
-            collector: Collector::new(io_enabled, workers)?,
+            collector: Collector::new(io_enabled, workers, fresh)?,
             previous: None,
             cpu: CpuTime::default(),
             cores: Vec::new(),
@@ -398,7 +398,7 @@ mod thread_tests {
     #[test]
     fn live_subprocess_appearance_and_removal_are_observed() {
         use std::process::{Command, Stdio};
-        let mut scanner = Scanner::new(false, 1).unwrap();
+        let mut scanner = Scanner::new(false, 1, false).unwrap();
         scanner.next(&Request::default()).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "scanner::thread_tests::wait_for_parent"])
