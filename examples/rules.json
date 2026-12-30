@@ -1,0 +1,22 @@
+{
+  "disable": [],
+  "allow": [
+    { "rule": "temp-image", "image": "/var/tmp/example-build/known-tool" }
+  ],
+  "rules": [
+    {
+      "id": "sustained-worker",
+      "score": 35,
+      "reason": "Long-running worker used at least one CPU for five samples",
+      "when": "cpu>=100 age>=5m",
+      "consecutive": 5
+    },
+    {
+      "id": "service-shell",
+      "score": 65,
+      "reason": "A web server directly started a shell",
+      "names": ["sh", "bash", "dash", "cmd.exe", "powershell.exe", "pwsh.exe"],
+      "parents": ["nginx", "apache2", "httpd", "w3wp.exe"]
+    }
+  ]
+}

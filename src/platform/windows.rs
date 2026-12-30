@@ -1,5 +1,5 @@
 //! One variable-length native query per process list, not one handle per process.
-//! Only the inspector opens a process, with limited query rights.
+//! The inspector and periodic image checks use limited query rights.
 use std::{
     io,
     mem::{size_of, size_of_val},
@@ -22,7 +22,9 @@ use windows_sys::{
         },
         Security::{GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TOKEN_USER, TokenUser},
         System::{
-            SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            SystemInformation::{
+                GetSystemWindowsDirectoryW, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+            },
             Threading::{
                 ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetProcessTimes, OpenProcess,
                 OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -290,7 +292,17 @@ fn thread_state(data: &[u8], count: u32, mut watch: Option<&mut ThreadGroup>) ->
     state
 }
 
-pub fn details(key: Key) -> io::Result<Details> {
+pub fn windows_root() -> Option<String> {
+    let mut path = [0_u16; 512];
+    // SAFETY: this is a writable buffer and the capacity is in UTF-16 units.
+    let n = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if n == 0 || n >= path.len() {
+        return None;
+    }
+    String::from_utf16(&path[..n]).ok()
+}
+
+fn open_checked(key: Key) -> io::Result<OwnedHandle> {
     // SAFETY: the handle is checked for null and transferred to OwnedHandle once.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, key.pid) };
     if handle.is_null() {
@@ -308,11 +320,31 @@ pub fn details(key: Key) -> io::Result<Details> {
     if stamp != key.start_id {
         return Err(changed_process());
     }
-    let mut path = vec![0_u16; 32768];
-    let mut len = path.len() as u32;
-    // SAFETY: len is the capacity in UTF-16 units and handle remains open.
-    let success = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) };
-    let executable = (success != 0).then(|| String::from_utf16_lossy(&path[..len as usize]));
+    Ok(process)
+}
+
+fn executable_name(handle: HANDLE) -> Option<String> {
+    let read = |path: &mut [u16]| {
+        let mut len = path.len() as u32;
+        // SAFETY: len is the capacity in UTF-16 units and handle remains open.
+        let success = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) };
+        if success == 0 {
+            return None;
+        }
+        String::from_utf16(path.get(..len as usize)?).ok()
+    };
+    read(&mut [0; 512]).or_else(|| read(&mut vec![0; 32768]))
+}
+
+pub fn image_path(key: Key) -> Option<String> {
+    let process = open_checked(key).ok()?;
+    executable_name(process.as_raw_handle())
+}
+
+pub fn details(key: Key) -> io::Result<Details> {
+    let process = open_checked(key)?;
+    let handle = process.as_raw_handle();
+    let executable = executable_name(handle);
     Ok(Details {
         owner: owner(handle),
         executable,

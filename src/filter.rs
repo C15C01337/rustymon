@@ -63,6 +63,8 @@ enum Predicate {
     Name(String),
     State(String),
     Event(String),
+    Rule(String),
+    Suspicious,
     Number(Field, Op, f64),
 }
 
@@ -80,6 +82,7 @@ enum Field {
     Io,
     Session,
     Handles,
+    Risk,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +111,23 @@ impl Op {
 impl Filter {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Detection conditions evaluate raw process counters, before findings and events exist.
+    pub fn condition(text: &str) -> Result<Self, String> {
+        let filter = Self::parse(text)?;
+        if filter.0.iter().flatten().any(|t| {
+            matches!(
+                t.predicate,
+                Predicate::Rule(_)
+                    | Predicate::Suspicious
+                    | Predicate::Event(_)
+                    | Predicate::Number(Field::Risk, _, _)
+            )
+        }) {
+            return Err("a detection rule cannot reference event, rule, risk or suspicious".into());
+        }
+        Ok(filter)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -166,7 +186,11 @@ impl Test {
         let Some(i) = token.find([':', '=', '<', '>', '!']) else {
             return Ok(Self {
                 negate,
-                predicate: Predicate::Text(token.to_lowercase()),
+                predicate: if token.eq_ignore_ascii_case("suspicious") {
+                    Predicate::Suspicious
+                } else {
+                    Predicate::Text(token.to_lowercase())
+                },
             });
         };
         let (field, tail) = token.split_at(i);
@@ -186,7 +210,7 @@ impl Test {
             return Err(format!("missing value for {field}"));
         }
         let name = field.to_ascii_lowercase();
-        if matches!(name.as_str(), "name" | "state" | "event") {
+        if matches!(name.as_str(), "name" | "state" | "event" | "rule") {
             if !matches!(op, Op::Eq | Op::Ne) {
                 return Err(format!("use : or != with {field}"));
             }
@@ -194,6 +218,7 @@ impl Test {
             let predicate = match name.as_str() {
                 "state" => Predicate::State(value),
                 "event" => Predicate::Event(value),
+                "rule" => Predicate::Rule(value),
                 _ => Predicate::Name(value),
             };
             return Ok(Self {
@@ -203,6 +228,7 @@ impl Test {
         }
         let field = match name.as_str() {
             "pid" => Field::Pid,
+            "risk" => Field::Risk,
             "ppid" => Field::Parent,
             "cpu" => Field::Cpu,
             "mem" | "rss" => Field::Mem,
@@ -265,6 +291,11 @@ impl Predicate {
                         && text.parse::<u32>().ok() == Some(p.pid))
             }
             Self::Name(name) => contains(&p.name, name),
+            Self::Suspicious => p.risk() != 0,
+            Self::Rule(name) => p
+                .findings()
+                .iter()
+                .any(|f| f.rule.eq_ignore_ascii_case(name)),
             Self::State(state) => {
                 p.state.label() == state || p.state.code().eq_ignore_ascii_case(state)
             }
@@ -277,6 +308,7 @@ impl Predicate {
             Self::Number(field, op, value) => {
                 let number = match field {
                     Field::Pid => Some(p.pid as f64),
+                    Field::Risk => Some(f64::from(p.risk())),
                     Field::Parent => Some(p.ppid as f64),
                     Field::Cpu => p.cpu_percent.map(f64::from),
                     Field::Mem => Some(p.rss_bytes as f64),

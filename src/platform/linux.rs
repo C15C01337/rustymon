@@ -503,6 +503,19 @@ fn parse_io(buf: &[u8]) -> Option<Io> {
     None
 }
 
+pub fn image_path(key: Key) -> Option<String> {
+    let base = format!("/proc/{}", key.pid);
+    let exe = fs::read_link(format!("{base}/exe")).ok()?;
+    // Check after readlink so PID reuse cannot associate another task's image
+    // with the original sample. Invalid UTF-8 must never match an exception.
+    let stat = File::open(format!("{base}/stat")).ok()?;
+    let current = read_stat(&stat, &mut [0; 4096], 1, 1)?;
+    if current.key() != key {
+        return None;
+    }
+    exe.into_os_string().into_string().ok()
+}
+
 pub fn details(key: Key) -> io::Result<Details> {
     let base = format!("/proc/{}", key.pid);
     let stat = File::open(format!("{base}/stat"))?;

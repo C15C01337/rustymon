@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    detect::Detector,
     filter::Watch,
     model::{
         CoreSpike, Event, EventKind, Frame, Host, Io, MIB, Platform, Process, ThreadGroup, VERSION,
@@ -16,6 +17,7 @@ use crate::{
 pub struct Request {
     pub threads: Option<u32>,
     pub watch: Option<Watch>,
+    pub warmup: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +37,7 @@ pub struct Options {
     pub workers: usize,
     pub fresh: bool,
     pub spike: SpikeRule,
+    pub detector: Option<Detector>,
 }
 
 impl Default for Options {
@@ -44,6 +47,7 @@ impl Default for Options {
             workers: 1,
             fresh: false,
             spike: SpikeRule::default(),
+            detector: None,
         }
     }
 }
@@ -55,6 +59,7 @@ pub struct Scanner {
     cpu: CpuTime,
     cores: Vec<CpuTime>,
     spike: SpikeRule,
+    detector: Option<Detector>,
     watch: Option<Watch>,
 }
 
@@ -68,6 +73,7 @@ impl Scanner {
         Ok(Self {
             collector: Collector::new(options.io_enabled, options.workers, options.fresh)?,
             spike: options.spike,
+            detector: options.detector,
             previous: None,
             cpu: CpuTime::default(),
             cores: Vec::new(),
@@ -107,6 +113,24 @@ impl Scanner {
             }
             events = compare(&mut processes, &before.processes, interval);
         }
+        let mut frame = Frame {
+            version: VERSION,
+            platform: Platform::NATIVE,
+            timestamp_ms,
+            interval_ms: interval.as_millis() as u64,
+            scan_us: 0,
+            host,
+            processes,
+            events,
+            thread_sample,
+        };
+        // The hidden batch warmup establishes rate counters only. Windows
+        // and Linux both emit existing rule hits on the first visible sample.
+        if !req.warmup
+            && let Some(detector) = &mut self.detector
+        {
+            detector.evaluate(&mut frame, self.previous.as_ref().map(|(_, f)| f.as_ref()));
+        }
         if let Some(watch) = &req.watch {
             let continuing = self.watch.as_ref().is_some_and(|old| watch.same_rule(old));
             let old = self
@@ -114,22 +138,13 @@ impl Scanner {
                 .as_ref()
                 .filter(|_| continuing)
                 .map(|(_, f)| f.as_ref());
-            watch_events(&mut events, &processes, old, watch);
+            watch_events(&mut frame.events, &frame.processes, old, watch);
         }
         self.watch = req.watch.clone();
         self.cpu = cpu;
         self.cores = cores;
-        let frame = Arc::new(Frame {
-            version: VERSION,
-            platform: Platform::NATIVE,
-            timestamp_ms,
-            interval_ms: interval.as_millis() as u64,
-            scan_us: start.elapsed().as_micros() as u64,
-            host,
-            processes,
-            events,
-            thread_sample,
-        });
+        frame.scan_us = start.elapsed().as_micros() as u64;
+        let frame = Arc::new(frame);
         self.previous = Some((start, Arc::clone(&frame)));
         Ok(frame)
     }

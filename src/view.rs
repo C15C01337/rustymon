@@ -11,6 +11,7 @@ use clap::ValueEnum;
 pub enum Sort {
     #[default]
     Cpu,
+    Risk,
     #[value(alias = "rss", alias = "memory")]
     Mem,
     Growth,
@@ -29,6 +30,7 @@ impl Sort {
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU%",
+            Self::Risk => "RISK",
             Self::Mem => "RSS",
             Self::Growth => "ΔRSS",
             Self::Read => "READ/s",
@@ -73,6 +75,7 @@ impl Sort {
                 return optional(value(a), value(b), desc);
             }
             Self::Mem => a.rss_bytes.cmp(&b.rss_bytes),
+            Self::Risk => a.risk().cmp(&b.risk()),
             Self::Pid => a.pid.cmp(&b.pid),
             Self::Ppid => a.ppid.cmp(&b.ppid),
             Self::Name => a
@@ -116,6 +119,7 @@ pub struct View {
     pub sort: Sort,
     pub reverse: bool,
     pub tree: bool,
+    pub suspicious: bool,
     pub folded: HashSet<Key>,
 }
 
@@ -148,7 +152,7 @@ impl View {
             } else {
                 p.rss_delta
             };
-            if self.filter.matches(p, None, growth) {
+            if (!self.suspicious || p.risk() > 0) && self.filter.matches(p, None, growth) {
                 rows.push(Row {
                     index,
                     growth,

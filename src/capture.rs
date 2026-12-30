@@ -99,6 +99,26 @@ impl Replay {
             .chain(frame.events.iter_mut().map(|e| &mut e.process))
         {
             p.name = clean(&p.name);
+            if let Some(a) = &mut p.assessment {
+                if a.findings.is_empty() || a.findings.len() > 64 {
+                    return Err(invalid("invalid number of findings"));
+                }
+                let mut total = 0_u8;
+                for f in &mut a.findings {
+                    if !(1..=100).contains(&f.score)
+                        || f.rule.len() > 40
+                        || f.reason.chars().count() > 160
+                    {
+                        return Err(invalid("invalid finding"));
+                    }
+                    f.rule = clean(&f.rule);
+                    f.reason = clean(&f.reason);
+                    total = (total + f.score).min(100);
+                }
+                if a.score != total {
+                    return Err(invalid("inconsistent risk score"));
+                }
+            }
         }
         if let Some(group) = &mut frame.thread_sample {
             for t in &mut group.entries {

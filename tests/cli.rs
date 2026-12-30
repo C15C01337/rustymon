@@ -278,3 +278,103 @@ fn core_views_support_limits_sparse_ids_and_spike_replay() {
             .success()
     );
 }
+
+#[test]
+fn detection_alerts_filter_and_replay_without_rereading_policy_or_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.json");
+    let log = dir.path().join("alert.jsonl");
+    let pid = std::process::id();
+    let config = serde_json::json!({"rules":[
+        {"id":"sample-test","score":61,"when":format!("pid:{pid}"),"reason":"Test process"}
+    ]});
+    fs::write(&path, config.to_string()).unwrap();
+    let listed = frames(&run(binary()
+        .arg("--rules")
+        .arg(&path)
+        .args(["--list-rules", "--json"])));
+    assert!(listed.iter().any(|r| r["rule"] == "sample-test"));
+    let alert = frames(&run(binary()
+        .arg("--rules")
+        .arg(&path)
+        .args([
+            "--json",
+            "--events",
+            "--filter",
+            "event:alert rule:sample-test",
+            "--count",
+            "3",
+            "-i",
+            "60",
+            "--record",
+        ])
+        .arg(&log)));
+    assert_eq!(alert.len(), 1);
+    assert_eq!(alert[0]["process"]["pid"], pid);
+    assert_eq!(alert[0]["kind"], "alert");
+    fs::write(&path, "{}").unwrap();
+    let replay = frames(&run(binary().arg("--replay").arg(&log).args([
+        "--json",
+        "--suspicious",
+        "--filter",
+        "risk>=61 rule:sample-test",
+    ])));
+    assert_eq!(replay.len(), 3);
+    for frame in &replay {
+        assert_eq!(frame["processes"].as_array().unwrap().len(), 1);
+        assert_eq!(frame["processes"][0]["pid"], pid);
+        assert!(frame["host"]["detection"]["checked"].as_u64().unwrap() > 0);
+        assert!(frame["host"]["detection"]["flagged"].as_u64().unwrap() > 0);
+    }
+    let negative = frames(&run(binary().arg("--replay").arg(&log).args([
+        "--json",
+        "--filter",
+        &format!("!suspicious pid:{pid}"),
+    ])));
+    assert!(
+        negative
+            .iter()
+            .all(|f| f["processes"].as_array().unwrap().is_empty())
+    );
+    let cutoff = frames(&run(binary().args(["--instant", "--json", "--no-detect"])));
+    assert!(cutoff[0]["host"].get("detection").is_none());
+    assert!(
+        cutoff[0]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("assessment").is_none())
+    );
+}
+
+#[test]
+fn invalid_policy_fails_before_recording_and_example_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.json");
+    let log = dir.path().join("out.jsonl");
+    fs::write(
+        &path,
+        r#"{"rules":[{"id":"bad","score":0,"when":"pid:1","reason":"invalid score"}]}"#,
+    )
+    .unwrap();
+    let output = binary()
+        .arg("--rules")
+        .arg(&path)
+        .arg("--record")
+        .arg(&log)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!log.exists());
+    let example = frames(&run(binary().args([
+        "--rules",
+        "examples/rules.json",
+        "--list-rules",
+        "--json",
+    ])));
+    assert!(
+        example
+            .iter()
+            .any(|r| r["rule"] == "sustained-worker" && r["consecutive"] == 5)
+    );
+}

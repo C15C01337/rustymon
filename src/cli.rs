@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     capture::{Recorder, Source},
+    detect::Detector,
     filter::{Filter, Watch},
     format::{age, bytes, delta, percent, rate, utc},
     model::{CoreSpike, Event, Frame, Host, Platform, Process, ThreadGroup},
@@ -34,18 +35,30 @@ pub struct Args {
     /// Log a WATCH event each time a process starts matching this condition
     #[arg(long, value_name = "QUERY", conflicts_with_all = ["replay","bench"])]
     pub watch: Option<Watch>,
-    /// Initial process ordering
-    #[arg(short, long, value_enum, default_value_t)]
-    pub sort: Sort,
+    /// Initial process ordering (CPU, or risk in review mode)
+    #[arg(short, long, value_enum)]
+    pub sort: Option<Sort>,
     /// Invert the sort order
     #[arg(short, long)]
     pub reverse: bool,
     /// Open the process tree
     #[arg(short, long, conflicts_with = "events")]
     pub tree: bool,
-    /// Show sampled activity (seen, gone, renamed, CPU, growth and I/O)
+    /// Show sampled lifecycle, threshold, watch and alert events
     #[arg(short, long)]
     pub events: bool,
+    /// Show only processes with rule matches, highest score first
+    #[arg(long, conflicts_with_all = ["no_detect","cores","spikes","bench"])]
+    pub suspicious: bool,
+    /// Apply a JSON file of custom rules, disabled checks and path exceptions
+    #[arg(long, value_name="FILE", conflicts_with_all = ["no_detect","replay"])]
+    pub rules: Option<PathBuf>,
+    /// Validate and list the active detection rules, then exit
+    #[arg(long, conflicts_with_all=["no_detect","bench","replay","record"])]
+    pub list_rules: bool,
+    /// Omit detection and its executable path lookups
+    #[arg(long, conflicts_with = "replay")]
+    pub no_detect: bool,
     /// Show logical CPU load and spike markers
     #[arg(long, conflicts_with_all = ["events","tree","threads","filter","bench"])]
     pub cores: bool,
@@ -109,6 +122,7 @@ impl Args {
         Request {
             threads: self.threads,
             watch: self.watch.clone(),
+            warmup: false,
         }
     }
 
@@ -119,7 +133,17 @@ impl Args {
         let workers = 1;
         let filter = Filter::parse(&self.filter)
             .map_err(|s| io::Error::new(io::ErrorKind::InvalidInput, s))?;
+        let detector = if self.no_detect || self.replay.is_some() {
+            None
+        } else {
+            let d = Detector::load(self.rules.as_deref(), self.fresh)?;
+            if self.list_rules {
+                return d.list(&mut io::stdout().lock(), self.json);
+            }
+            Some(d)
+        };
         let options = Options {
+            detector,
             io_enabled: !self.no_io,
             workers,
             fresh: self.fresh,
@@ -133,7 +157,12 @@ impl Args {
         }
         let view = View {
             filter,
-            sort: self.sort,
+            sort: self.sort.unwrap_or(if self.suspicious {
+                Sort::Risk
+            } else {
+                Sort::Cpu
+            }),
+            suspicious: self.suspicious,
             reverse: self.reverse,
             tree: self.tree,
             ..View::default()
@@ -175,6 +204,7 @@ impl Args {
             source.next(&Request {
                 threads: self.threads,
                 watch: None,
+                warmup: true,
             })?;
             thread::sleep(interval.saturating_sub(start.elapsed()));
         }
@@ -287,7 +317,8 @@ impl Args {
         }
         let events = || {
             frame.events.iter().filter(|e| {
-                self.threads.is_none_or(|pid| pid == e.process.pid)
+                (!view.suspicious || e.process.risk() > 0)
+                    && self.threads.is_none_or(|pid| pid == e.process.pid)
                     && view
                         .filter
                         .matches(&e.process, Some(e.kind), e.process.rss_delta)
@@ -358,7 +389,12 @@ impl Args {
                     utc(frame.timestamp_ms),
                     e.kind.label()
                 )?;
-                print_process(out, &e.process, 0)?;
+                print_process(
+                    out,
+                    &e.process,
+                    0,
+                    self.suspicious || e.kind == crate::model::EventKind::Alert,
+                )?;
             }
             return Ok(());
         }
@@ -374,13 +410,24 @@ impl Args {
             frame.processes.len(),
             frame.scan_us as f64 / 1000.0
         )?;
+        if self.suspicious {
+            if let Some(c) = &frame.host.detection {
+                writeln!(
+                    out,
+                    "{} flagged  ·  {} checked  ·  {}/{} image paths  ·  {} rules",
+                    c.flagged, c.checked, c.paths, c.checked, c.rules
+                )?;
+            } else {
+                writeln!(out, "No detection data in this snapshot")?;
+            }
+        }
         writeln!(
             out,
-            "{:>8} {:>8} S {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7}  PROCESS",
+            "{:>8} {:>8} S {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} RISK  PROCESS",
             "PID", "PPID", "CPU%", "RSS", "ΔRSS", "READ/s", "WRITE/s", "THR", "AGE"
         )?;
         for row in &rows {
-            print_process(out, &frame.processes[row.index], row.depth)?;
+            print_process(out, &frame.processes[row.index], row.depth, self.suspicious)?;
         }
         if let Some(group) = thread_sample {
             writeln!(out, "Threads for PID {}", group.pid)?;
@@ -408,10 +455,10 @@ impl Args {
     }
 }
 
-fn print_process(out: &mut impl Write, p: &Process, depth: usize) -> io::Result<()> {
+fn print_process(out: &mut impl Write, p: &Process, depth: usize, explain: bool) -> io::Result<()> {
     writeln!(
         out,
-        "{:>8} {:>8} {} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7}  {}{}{}",
+        "{:>8} {:>8} {} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} {:>4}  {}{}{}",
         p.pid,
         p.ppid,
         p.state.code(),
@@ -422,15 +469,27 @@ fn print_process(out: &mut impl Write, p: &Process, depth: usize) -> io::Result<
         rate(p.io_bytes_per_sec.map(|io| io.write)),
         p.threads,
         age(p.age_secs),
+        p.risk(),
         "  ".repeat(depth.min(32)),
         if depth > 0 { "└ " } else { "" },
         p.name
-    )
+    )?;
+    if explain {
+        for hit in p.findings() {
+            writeln!(
+                out,
+                "           +{:<3} {:<20}  {}",
+                hit.score, hit.rule, hit.reason
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
     let io_enabled = options.io_enabled;
     let fresh = options.fresh;
+    let detection = options.detector.is_some();
     #[cfg(windows)]
     let workers = options.workers;
     let mut scanner = Scanner::new(options)?;
@@ -464,15 +523,16 @@ fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
             "{}",
             serde_json::json!({
                 "scans":n, "workers": workers, "io_enabled":io_enabled, "mean_processes":avg_processes,
-                "skipped":skipped, "mean_cached_exits":avg_cached, "fresh":fresh, "cold_us":cold_us, "mean_us":avg_us, "p50_us":p50,
+                "skipped":skipped, "mean_cached_exits":avg_cached, "fresh":fresh, "detection":detection, "cold_us":cold_us, "mean_us":avg_us, "p50_us":p50,
                 "p95_us":p95, "p99_us":p99
             })
         )
     } else {
         writeln!(
             out,
-            "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan ({avg_cached:.1} cached exits)  |  I/O {}  |  {skipped} skipped",
-            if io_enabled { "on" } else { "off" }
+            "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan ({avg_cached:.1} cached exits)  |  I/O {}  |  detection {}  |  {skipped} skipped",
+            if io_enabled { "on" } else { "off" },
+            if detection { "on" } else { "off" }
         )?;
         writeln!(
             out,

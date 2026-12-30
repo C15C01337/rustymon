@@ -94,6 +94,28 @@ pub struct Key {
     pub start_id: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule: CompactString,
+    pub score: u8,
+    pub reason: CompactString,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub score: u8,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Coverage {
+    pub checked: u32,
+    pub paths: u32,
+    pub cached: u32,
+    pub flagged: u32,
+    pub rules: u32,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Process {
     pub pid: u32,
@@ -119,9 +141,21 @@ pub struct Process {
     pub cpu_percent: Option<f32>,
     pub rss_delta: Option<i64>,
     pub io_bytes_per_sec: Option<Io>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Box<Assessment>>,
 }
 
 impl Process {
+    pub fn risk(&self) -> u8 {
+        self.assessment.as_ref().map_or(0, |a| a.score)
+    }
+
+    pub fn findings(&self) -> &[Finding] {
+        self.assessment
+            .as_ref()
+            .map_or(&[], |a| a.findings.as_slice())
+    }
+
     pub fn key(&self) -> Key {
         Key {
             pid: self.pid,
@@ -142,6 +176,7 @@ pub enum EventKind {
     Gone,
     Renamed,
     Watch,
+    Alert,
     Cpu,
     Growth,
     Io,
@@ -154,6 +189,7 @@ impl EventKind {
             Self::Gone => "GONE",
             Self::Renamed => "RENAME",
             Self::Watch => "WATCH",
+            Self::Alert => "ALERT",
             Self::Cpu => "CPU",
             Self::Growth => "GROW",
             Self::Io => "I/O",
@@ -198,6 +234,8 @@ pub struct Host {
     #[serde(default)]
     pub cached_exits: u32,
     pub io_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detection: Option<Coverage>,
 }
 
 impl Host {

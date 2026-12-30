@@ -1,17 +1,17 @@
-//! The regular scan collects counters only. Costlier, potentially sensitive details
-//! are resolved separately for one selected, identity-checked process.
+//! Native counters and identity-checked image lookups. Owner and command
+//! line details are resolved separately for the selected process.
 use crate::model::{Host, Process, ThreadGroup};
 use std::io;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Collector, details};
+pub use linux::{Collector, details, image_path};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Collector, details};
+pub use windows::{Collector, details, image_path, windows_root};
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("RustyMon supports Linux and Windows.");

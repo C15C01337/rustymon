@@ -1,5 +1,6 @@
 mod capture;
 mod cli;
+mod detect;
 mod filter;
 mod format;
 mod model;

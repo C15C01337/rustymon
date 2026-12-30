@@ -202,7 +202,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
                         EventKind::Seen => GREEN,
                         EventKind::Gone => DIM,
                         EventKind::Renamed => BLUE,
-                        EventKind::Cpu => CORAL,
+                        EventKind::Cpu | EventKind::Alert => CORAL,
                         EventKind::Growth => AMBER,
                         EventKind::Io => VIOLET,
                         EventKind::Watch => AMBER,
@@ -296,6 +296,13 @@ fn metric(p: &Process, growth: Option<i64>, sort: Sort) -> (CompactString, Style
             }),
         ),
         Cpu => (percent(p.cpu_percent), fg(heat(p.cpu_percent))),
+        Risk => match p.risk() {
+            0 => ("·".into(), fg(MUTE)),
+            n => (
+                format_compact!("{n}"),
+                fg(if n >= 70 { CORAL } else { AMBER }),
+            ),
+        },
         Mem => (
             bytes(p.rss_bytes),
             fg(if p.rss_bytes > 0 { BLUE } else { MUTE }),

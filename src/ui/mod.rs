@@ -217,6 +217,7 @@ fn event_loop(
             scan.send(Request {
                 threads: app.thread_pid(),
                 watch: app.watch.clone(),
+                warmup: false,
             })
             .map_err(|_| io::Error::other("collector unavailable"))?;
             scanning = true;
