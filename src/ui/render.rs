@@ -378,7 +378,11 @@ fn footer(s: &mut Screen, app: &App, w: u16, y: u16) {
             (", .", "Spikes"),
             ("b", "Baseline"),
             ("f", "Follow"),
-            ("h", "Cores"),
+            if app.compact {
+                ("H", "Full")
+            } else {
+                ("h", "Cores")
+            },
         ]
     };
     let mut x = 1;
@@ -433,7 +437,7 @@ const HELP: &[(&str, &str)] = &[
     ("c m d i", "Order by CPU, RSS, RSS change or combined I/O"),
     ("p n a r", "PID, name, age or reverse  ·  click a column"),
     ("b", "Set or clear the RSS comparison baseline"),
-    ("h", "Toggle logical CPU meters"),
+    ("h / H", "Toggle core histories / compact dashboard"),
     ("Space", "Pause sampling or resume  ·  + faster  − slower"),
     ("← →", "Pause and step through snapshots, → at end samples"),
     ("/", "Filter live  ·  Enter apply  ·  Esc cancel or clear"),
@@ -706,6 +710,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_dashboard_can_restore_charts_without_losing_data() {
+        let mut a = app();
+        let full = screen(&mut a, 148, 32);
+        assert!(full.contains("LOGICAL CPUs") && full.contains("HISTORY"));
+        let n = a.visible;
+        a.key(crossterm::event::KeyCode::Char('H').into());
+        let small = screen(&mut a, 148, 32);
+        assert!(!small.contains("LOGICAL CPUs") && !small.contains("HISTORY"));
+        assert!(small.contains("READ~") && small.contains("CPU%") && a.visible > n);
+        a.key(crossterm::event::KeyCode::Char('h').into());
+        assert_eq!(screen(&mut a, 148, 32), full);
     }
 
     #[test]

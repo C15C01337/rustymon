@@ -72,6 +72,7 @@ def run(command, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="target/release/rustymon")
+    parser.add_argument("--include-compact", action="store_true", help="Also measure RustyMon with --compact")
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--warmup", type=float, default=3)
     parser.add_argument("--rounds", type=int, default=1)
@@ -81,7 +82,10 @@ if __name__ == "__main__":
         parser.error("interval must be a multiple of 100 ms, from 100 to 60000")
     commands = [[options.binary, "--interval", str(options.interval)],
                 ["htop", "-d", str(options.interval // 100)]]
+    if options.include_compact:
+        commands.append([*commands[0], "--compact"])
     for _ in range(options.rounds):
         for cmd in commands:
             run(cmd, options)
-        commands.reverse()
+        # Let each of the three modes go first once in a three-round run.
+        commands = commands[1:] + commands[:1]

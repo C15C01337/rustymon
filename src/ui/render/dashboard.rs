@@ -11,7 +11,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) -> u
     if app.tab == Tab::Review {
         y += review::summary(s, app, area);
     } else {
-        if h >= 22 && w >= 94 && !(app.inspect && w < 122 && h < 27) {
+        if !app.compact && h >= 22 && w >= 94 && !(app.inspect && w < 122 && h < 27) {
             panels(s, app, w, hit);
             y += 6;
         } else if h >= 12 && w >= 72 {
@@ -34,7 +34,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) -> u
             );
             y += 1;
         }
-        if app.show_cores && h >= 13 && !app.current().host.cores.is_empty() {
+        if !app.compact && app.show_cores && h >= 13 && !app.current().host.cores.is_empty() {
             let height = if app.inspect && w < 122 {
                 2
             } else {

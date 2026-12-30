@@ -90,6 +90,7 @@ pub struct App {
     pub help: bool,
     pub help_scroll: usize,
     pub show_cores: bool,
+    pub compact: bool,
     core_focus: Option<u32>,
     before_review: Option<(Sort, bool)>,
     pub inspect: bool,
@@ -142,6 +143,7 @@ impl App {
             help: false,
             help_scroll: 0,
             show_cores: true,
+            compact: args.compact,
             core_focus: None,
             before_review: args.suspicious.then_some((Sort::Cpu, false)),
             inspect: false,
@@ -889,7 +891,12 @@ impl App {
             Char('u') => self.jump_to_parent(),
             Char('[') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_sub(1),
             Char(']') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_add(1),
+            Char('h') if self.compact => {
+                self.compact = false;
+                self.show_cores = true;
+            }
             Char('h') => self.show_cores = !self.show_cores,
+            Char('H') => self.compact = !self.compact,
             Char('b') if self.tab.process_list() => {
                 self.baseline = if self.baseline.is_none() {
                     Some(self.snapshot.clone())

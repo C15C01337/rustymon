@@ -84,7 +84,7 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
     }
     include(Field(Threads), 8);
     include(Field(Age), 8);
-    if !events {
+    if !events && !app.compact {
         include(Trend, 9);
     }
     include(Field(Ppid), 12);

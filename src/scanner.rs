@@ -233,7 +233,7 @@ fn elapsed(now: Option<Instant>, before: Option<Instant>, interval: Duration) ->
 fn utilization(now: CpuTime, old: CpuTime) -> Option<f32> {
     let elapsed = now.total.checked_sub(old.total)?;
     let idle = now.idle.checked_sub(old.idle)?;
-    (elapsed > 0).then(|| 100.0 * elapsed.saturating_sub(idle) as f32 / elapsed as f32)
+    (elapsed > 0).then(|| (100.0 * elapsed.saturating_sub(idle) as f64 / elapsed as f64) as f32)
 }
 
 // Merge the two PID-ordered streams in linear time, without allocating a map per scan.

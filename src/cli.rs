@@ -23,7 +23,7 @@ pub const DEFAULT_INTERVAL: u64 = 500;
 #[command(
     version,
     about,
-    after_help = "In the TUI press ? for controls. Redirected output defaults to one snapshot.\nExamples:\n  rustymon --tree --filter 'mem>64M !chrome'\n  rustymon --json --count 10 -i 250\n  rustymon --record session.jsonl\n  rustymon --replay session.jsonl --events"
+    after_help = "In the TUI press ? for controls. Redirected output defaults to one snapshot.\nExamples:\n  rustymon --cores\n  rustymon --suspicious --filter 'risk>=50'\n  rustymon --spikes --count 0 --json\n  rustymon --tree --filter 'mem>64M !chrome'\n  rustymon --json --count 10 -i 250\n  rustymon --record session.jsonl\n  rustymon --replay session.jsonl --events"
 )]
 pub struct Args {
     /// Refresh period in milliseconds (50–60000)
@@ -84,7 +84,7 @@ pub struct Args {
     #[cfg(target_os = "linux")]
     #[arg(long, default_value_t=1, conflicts_with="replay",value_parser=clap::value_parser!(u8).range(1..=16))]
     pub workers: u8,
-    /// Print one snapshot, including rates measured over one interval
+    /// Print one snapshot after rate warmup (two intervals for changes)
     #[arg(long, conflicts_with = "count")]
     pub once: bool,
     /// Emit the first snapshot without waiting for rate counters
@@ -108,6 +108,9 @@ pub struct Args {
     /// Number of snapshots available for interactive rewind (subject to the row cap)
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=600))]
     pub history: u16,
+    /// Use the compact TUI without continuously scrolling charts
+    #[arg(long)]
+    pub compact: bool,
     /// Disable TUI mouse capture to allow native terminal selection
     #[arg(long)]
     pub no_mouse: bool,
