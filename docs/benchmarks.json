@@ -2,84 +2,273 @@
   "os": "Linux",
   "kernel": "7.0.0-48-generic",
   "machine": "x86_64",
-  "cpus": 8,
+  "logical_cpus": 8,
+  "cpu_model": "Intel(R) Xeon(R) Silver 4216 CPU @ 2.10GHz",
+  "compiler": "rustc 1.101.0 (4fe83d837 2026-12-22)",
   "process_states": {
     "S": 148,
-    "I": 111,
+    "I": 112,
     "Z": 283,
     "D": 1,
     "R": 1
   },
-  "htop": "htop 3.4.1",
   "scans": [
     {
-      "cold_us": 17634,
+      "cold_us": 20854,
+      "cores_only": false,
+      "detection": true,
+      "fresh": false,
       "io_enabled": true,
-      "mean_processes": 545.0,
-      "mean_us": 8547.984359999997,
-      "p50_us": 8329.315999999999,
-      "p95_us": 10689.769999999999,
-      "p99_us": 14395.715999999999,
+      "logical_cpus": 8,
+      "mean_cached_exits": 282.164,
+      "mean_processes": 546.098,
+      "mean_us": 6022.389607999995,
+      "p50_us": 5426.208,
+      "p95_us": 9403.751,
+      "p99_us": 18150.393,
+      "scans": 500,
+      "skipped": 4,
+      "workers": 1,
+      "wall_seconds": 3.04086,
+      "user_seconds": 0.54306,
+      "system_seconds": 2.49281,
+      "version": "rustymon 0.2.0",
+      "options": []
+    },
+    {
+      "cold_us": 21387,
+      "cores_only": false,
+      "detection": false,
+      "fresh": false,
+      "io_enabled": true,
+      "logical_cpus": 8,
+      "mean_cached_exits": 282.214,
+      "mean_processes": 546.0,
+      "mean_us": 5655.983513999999,
+      "p50_us": 5307.362,
+      "p95_us": 7994.607000000001,
+      "p99_us": 12682.598,
       "scans": 500,
       "skipped": 0,
       "workers": 1,
-      "wall_seconds": 4.2978,
-      "user_seconds": 0.6406,
-      "system_seconds": 3.6527
+      "wall_seconds": 2.85446,
+      "user_seconds": 0.46826,
+      "system_seconds": 2.38179,
+      "version": "rustymon 0.2.0",
+      "options": [
+        "--no-detect"
+      ]
     },
     {
-      "cold_us": 46222,
+      "cold_us": 26542,
+      "cores_only": false,
+      "detection": true,
+      "fresh": true,
       "io_enabled": true,
-      "mean_processes": 544.996,
-      "mean_us": 7494.199160000005,
-      "p50_us": 6878.71,
-      "p95_us": 12114.39,
-      "p99_us": 14109.563,
+      "logical_cpus": 8,
+      "mean_cached_exits": 0.0,
+      "mean_processes": 546.03,
+      "mean_us": 12863.884884000001,
+      "p50_us": 12110.163,
+      "p95_us": 18857.485,
+      "p99_us": 24110.719999999998,
       "scans": 500,
-      "skipped": 2,
-      "workers": 2,
-      "wall_seconds": 3.801,
-      "user_seconds": 0.9016,
-      "system_seconds": 4.7866
+      "skipped": 5,
+      "workers": 1,
+      "wall_seconds": 6.46649,
+      "user_seconds": 0.98059,
+      "system_seconds": 5.47814,
+      "version": "rustymon 0.2.0",
+      "options": [
+        "--fresh"
+      ]
     },
     {
-      "cold_us": 11574,
+      "cold_us": 21480,
+      "cores_only": false,
+      "detection": true,
+      "fresh": false,
       "io_enabled": false,
-      "mean_processes": 545.0,
-      "mean_us": 6849.541695999996,
-      "p50_us": 6601.508,
-      "p95_us": 9288.777999999998,
-      "p99_us": 13056.826000000001,
+      "logical_cpus": 8,
+      "mean_cached_exits": 282.25,
+      "mean_processes": 546.0,
+      "mean_us": 5500.526254,
+      "p50_us": 4417.509,
+      "p95_us": 11145.385,
+      "p99_us": 26990.343,
       "scans": 500,
       "skipped": 0,
       "workers": 1,
-      "wall_seconds": 3.4403,
-      "user_seconds": 0.6047,
-      "system_seconds": 2.829
+      "wall_seconds": 2.77572,
+      "user_seconds": 0.48064,
+      "system_seconds": 2.28739,
+      "version": "rustymon 0.2.0",
+      "options": [
+        "--no-io"
+      ]
+    },
+    {
+      "cold_us": 70919,
+      "cores_only": false,
+      "detection": true,
+      "fresh": false,
+      "io_enabled": true,
+      "logical_cpus": 8,
+      "mean_cached_exits": 282.188,
+      "mean_processes": 546.004,
+      "mean_us": 5722.313260000004,
+      "p50_us": 5355.403,
+      "p95_us": 9340.809000000001,
+      "p99_us": 15601.694,
+      "scans": 500,
+      "skipped": 1,
+      "workers": 2,
+      "wall_seconds": 2.93965,
+      "user_seconds": 0.65385,
+      "system_seconds": 3.1788,
+      "version": "rustymon 0.2.0",
+      "options": [
+        "--workers",
+        "2"
+      ]
+    },
+    {
+      "cold_us": 409,
+      "cores_only": true,
+      "detection": false,
+      "fresh": false,
+      "io_enabled": false,
+      "logical_cpus": 8,
+      "mean_cached_exits": 0.0,
+      "mean_processes": 0.0,
+      "mean_us": 97.08276600000002,
+      "p50_us": 39.658,
+      "p95_us": 298.064,
+      "p99_us": 1045.072,
+      "scans": 500,
+      "skipped": 0,
+      "workers": 1,
+      "wall_seconds": 0.05276,
+      "user_seconds": 0.00748,
+      "system_seconds": 0.04383,
+      "version": "rustymon 0.2.0",
+      "options": [
+        "--cores"
+      ]
     }
   ],
-  "measured_on_utc": "2026-12-30",
-  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-  "cpu_model": "Intel Xeon Silver 4216 @ 2.10 GHz",
-  "binary_sha256": "bfa401981b6f403f494d7bff7c4195e8c58568f2b5dcaae00318a5060faae85c",
-  "terminal": {
-    "columns": 120,
-    "rows": 32,
-    "interval_ms": 500,
-    "warmup_seconds": 5,
+  "baseline": {
+    "cold_us": 28963,
+    "io_enabled": true,
+    "mean_processes": 546.0,
+    "mean_us": 11048.297055999994,
+    "p50_us": 9567.938999999998,
+    "p95_us": 18555.802,
+    "p99_us": 24946.088000000003,
+    "scans": 500,
+    "skipped": 0,
+    "workers": 1,
+    "wall_seconds": 5.56934,
+    "user_seconds": 0.87276,
+    "system_seconds": 4.67969,
+    "version": "rustymon 0.1.0",
+    "options": []
+  },
+  "extra": {
+    "sleepers": 192,
+    "process_states": {
+      "S": 340,
+      "I": 112,
+      "Z": 283,
+      "D": 1,
+      "R": 1
+    },
+    "baseline": {
+      "cold_us": 46341,
+      "io_enabled": true,
+      "mean_processes": 738.0,
+      "mean_us": 11709.728439999999,
+      "p50_us": 11425.710000000001,
+      "p95_us": 15222.047,
+      "p99_us": 20464.024,
+      "scans": 500,
+      "skipped": 0,
+      "workers": 1,
+      "wall_seconds": 5.90965,
+      "user_seconds": 0.90662,
+      "system_seconds": 4.99302,
+      "version": "rustymon 0.1.0",
+      "options": []
+    },
+    "scans": [
+      {
+        "cold_us": 63044,
+        "cores_only": false,
+        "detection": true,
+        "fresh": false,
+        "io_enabled": true,
+        "logical_cpus": 8,
+        "mean_cached_exits": 281.368,
+        "mean_processes": 738.0,
+        "mean_us": 9994.048260000005,
+        "p50_us": 9166.749,
+        "p95_us": 15660.962000000001,
+        "p99_us": 20181.642,
+        "scans": 500,
+        "skipped": 0,
+        "workers": 1,
+        "wall_seconds": 5.08464,
+        "user_seconds": 0.83514,
+        "system_seconds": 4.23662,
+        "version": "rustymon 0.2.0",
+        "options": []
+      },
+      {
+        "cold_us": 124500,
+        "cores_only": false,
+        "detection": true,
+        "fresh": false,
+        "io_enabled": true,
+        "logical_cpus": 8,
+        "mean_cached_exits": 281.574,
+        "mean_processes": 738.0,
+        "mean_us": 8537.702989999996,
+        "p50_us": 8198.814,
+        "p95_us": 13036.928,
+        "p99_us": 20884.41,
+        "scans": 500,
+        "skipped": 0,
+        "workers": 2,
+        "wall_seconds": 4.40393,
+        "user_seconds": 1.02789,
+        "system_seconds": 5.32265,
+        "version": "rustymon 0.2.0",
+        "options": [
+          "--workers",
+          "2"
+        ]
+      }
+    ]
+  },
+  "htop": "htop 3.4.1",
+  "tui": {
+    "warmup": 5,
+    "seconds": 35,
     "rounds": 3,
+    "interval_ms": 500,
+    "terminal": "120x32",
     "runs": [
       {
         "command": [
-          "target/x86_64-unknown-linux-musl/release/rustymon",
+          "rustymon",
           "--interval",
           "500"
         ],
-        "seconds": 35.001,
-        "visible_pids": 545,
-        "cpu_percent_one_core": 4.057,
-        "final_rss_mib": 3.19,
-        "terminal_bytes": 139012
+        "seconds": 35.003,
+        "visible_pids": 546,
+        "cpu_percent_one_core": 4.114,
+        "final_rss_mib": 3.76,
+        "terminal_bytes": 188881
       },
       {
         "command": [
@@ -89,9 +278,22 @@
         ],
         "seconds": 35.0,
         "visible_pids": 546,
-        "cpu_percent_one_core": 9.429,
+        "cpu_percent_one_core": 10.828,
         "final_rss_mib": 6.18,
-        "terminal_bytes": 98925
+        "terminal_bytes": 88268
+      },
+      {
+        "command": [
+          "rustymon",
+          "--interval",
+          "500",
+          "--compact"
+        ],
+        "seconds": 35.0,
+        "visible_pids": 546,
+        "cpu_percent_one_core": 4.229,
+        "final_rss_mib": 4.0,
+        "terminal_bytes": 149445
       },
       {
         "command": [
@@ -99,35 +301,61 @@
           "-d",
           "5"
         ],
-        "seconds": 35.0,
-        "visible_pids": 547,
-        "cpu_percent_one_core": 9.914,
+        "seconds": 35.001,
+        "visible_pids": 545,
+        "cpu_percent_one_core": 10.085,
         "final_rss_mib": 6.13,
-        "terminal_bytes": 90085
+        "terminal_bytes": 98859
       },
       {
         "command": [
-          "target/x86_64-unknown-linux-musl/release/rustymon",
+          "rustymon",
           "--interval",
-          "500"
+          "500",
+          "--compact"
         ],
         "seconds": 35.001,
-        "visible_pids": 548,
-        "cpu_percent_one_core": 3.8,
-        "final_rss_mib": 3.3,
-        "terminal_bytes": 142157
+        "visible_pids": 546,
+        "cpu_percent_one_core": 4.143,
+        "final_rss_mib": 3.79,
+        "terminal_bytes": 138082
       },
       {
         "command": [
-          "target/x86_64-unknown-linux-musl/release/rustymon",
+          "rustymon",
           "--interval",
           "500"
         ],
         "seconds": 35.0,
-        "visible_pids": 547,
-        "cpu_percent_one_core": 4.943,
-        "final_rss_mib": 3.0,
-        "terminal_bytes": 144067
+        "visible_pids": 546,
+        "cpu_percent_one_core": 4.086,
+        "final_rss_mib": 3.8,
+        "terminal_bytes": 182496
+      },
+      {
+        "command": [
+          "rustymon",
+          "--interval",
+          "500",
+          "--compact"
+        ],
+        "seconds": 35.001,
+        "visible_pids": 546,
+        "cpu_percent_one_core": 3.886,
+        "final_rss_mib": 3.98,
+        "terminal_bytes": 154820
+      },
+      {
+        "command": [
+          "rustymon",
+          "--interval",
+          "500"
+        ],
+        "seconds": 35.0,
+        "visible_pids": 546,
+        "cpu_percent_one_core": 3.971,
+        "final_rss_mib": 3.7,
+        "terminal_bytes": 185409
       },
       {
         "command": [
@@ -135,11 +363,11 @@
           "-d",
           "5"
         ],
-        "seconds": 35.001,
-        "visible_pids": 547,
-        "cpu_percent_one_core": 13.685,
-        "final_rss_mib": 6.2,
-        "terminal_bytes": 110688
+        "seconds": 35.0,
+        "visible_pids": 546,
+        "cpu_percent_one_core": 9.371,
+        "final_rss_mib": 6.12,
+        "terminal_bytes": 128755
       }
     ]
   }
