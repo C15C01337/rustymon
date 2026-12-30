@@ -322,6 +322,31 @@ impl App {
         self.switch(Tab::Cores);
     }
 
+    // Open the selected branch even if the parent or siblings have no findings.
+    fn review_tree(&mut self) {
+        let Some(p) = self.process() else {
+            return;
+        };
+        let key = p.key();
+        let root = self.current().parent(p).map_or(key, Process::key);
+        self.view.filter = Filter::default();
+        self.query.clear();
+        self.view.folded.remove(&root);
+        self.view.folded.remove(&key);
+        self.view.root = Some(root);
+        self.switch(Tab::Tree);
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|r| self.current().processes[r.index].key() == key)
+        {
+            self.select(index);
+            self.follow = Some(key);
+        }
+        self.notice =
+            Some("Showing parent and siblings  ·  s shows all  ·  4 returns to Review".into());
+    }
+
     pub fn open_process(&mut self, key: Key) {
         self.paused = true;
         self.step = false;
@@ -491,6 +516,10 @@ impl App {
         if tab == Tab::Activity && self.context.is_some() {
             self.back_to_activity();
             return;
+        }
+        if self.tab == Tab::Activity && tab != Tab::Activity && self.query == "event:alert" {
+            self.view.filter = Filter::default();
+            self.query.clear();
         }
         if tab == Tab::Review && self.tab != Tab::Review {
             self.before_review = Some((self.view.sort, self.view.reverse));
@@ -790,6 +819,7 @@ impl App {
                 self.help_scroll = 0;
             }
             Esc | Char('v') if self.in_context() => self.back_to_activity(),
+            Char('v') if self.tab == self::Tab::Review => self.review_tree(),
             Char('v') if self.tab == self::Tab::Cores => {
                 self.paused = true;
                 self.step = false;
@@ -976,6 +1006,12 @@ mod tests {
         assert_eq!(a.view.sort, Sort::Risk);
         assert_eq!(a.process().unwrap().pid, 2);
         assert_eq!(a.visible_alerts().count(), 1);
+        press(&mut a, KeyCode::Char('v'));
+        assert_eq!(a.tab, Tab::Tree);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.process().unwrap().pid, 2);
+        assert_eq!(a.view.root.unwrap().pid, 1);
+        press(&mut a, KeyCode::Char('4'));
         press(&mut a, KeyCode::Char('A'));
         assert_eq!(a.tab, Tab::Activity);
         assert_eq!(

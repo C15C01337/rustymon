@@ -79,6 +79,18 @@ impl Screen<'_> {
         self.0.set_stringn(x, y, text, width as usize, style).0
     }
 
+    fn clipped(&mut self, x: u16, y: u16, width: u16, value: impl AsRef<str>, style: Style) {
+        if width == 0 {
+            return;
+        }
+        let text = value.as_ref();
+        let truncated = text.width() > width as usize;
+        self.put(x, y, width - u16::from(truncated), text, style);
+        if truncated {
+            self.cell(x + width - 1, y, "…", fg(DIM));
+        }
+    }
+
     fn right(&mut self, x: u16, y: u16, width: u16, text: impl AsRef<str>, style: Style) {
         let len = text.as_ref().width().min(width as usize) as u16;
         self.put(x + width - len, y, len, text, style);
@@ -315,6 +327,7 @@ fn footer(s: &mut Screen, app: &App, w: u16, y: u16) {
     } else if app.tab == Tab::Review && !app.inspect {
         vec![
             ("Enter", "Inspect"),
+            ("v", "Tree context"),
             ("A", "Alert history"),
             ("/", "Filter"),
             ("x", "Risk"),
@@ -393,6 +406,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "In Cores",
         "Enter goes to peak  ·  v shows processes at sample",
+    ),
+    (
+        "Review · v",
+        "See the flagged process alongside its parent and siblings",
     ),
     ("x / A", "Sort by risk / open alert history"),
     ("↑ ↓ / j k", "Select  ·  PgUp PgDn page  ·  Home End jump"),
