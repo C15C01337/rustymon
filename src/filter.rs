@@ -37,6 +37,10 @@ impl FromStr for Watch {
 }
 
 impl Watch {
+    pub fn needs_two_rates(&self) -> bool {
+        self.0.filter.needs_two_rates()
+    }
+
     pub fn text(&self) -> &str {
         &self.0.text
     }
@@ -73,6 +77,7 @@ enum Field {
     Pid,
     Parent,
     Cpu,
+    Rise,
     Mem,
     Growth,
     Threads,
@@ -109,6 +114,13 @@ impl Op {
 }
 
 impl Filter {
+    pub fn needs_two_rates(&self) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .any(|t| matches!(t.predicate, Predicate::Number(Field::Rise, _, _)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -231,6 +243,7 @@ impl Test {
             "risk" => Field::Risk,
             "ppid" => Field::Parent,
             "cpu" => Field::Cpu,
+            "rise" => Field::Rise,
             "mem" | "rss" => Field::Mem,
             "growth" | "delta" => Field::Growth,
             "threads" => Field::Threads,
@@ -258,7 +271,7 @@ fn parse_value(field: Field, raw: &str) -> Option<f64> {
     let value = raw[..i].parse::<f64>().ok()?;
     let unit = raw[i..].to_ascii_lowercase();
     let scale = match (field, unit.as_str()) {
-        (_, "") | (Field::Cpu, "%") | (Field::Age, "s") => 1.0,
+        (_, "") | (Field::Rise, "pp") | (Field::Cpu, "%") | (Field::Age, "s") => 1.0,
         (Field::Age, "m") => 60.0,
         (Field::Age, "h") => 3600.0,
         (Field::Age, "d") => 86400.0,
@@ -311,6 +324,7 @@ impl Predicate {
                     Field::Risk => Some(f64::from(p.risk())),
                     Field::Parent => Some(p.ppid as f64),
                     Field::Cpu => p.cpu_percent.map(f64::from),
+                    Field::Rise => p.cpu_delta.map(f64::from),
                     Field::Mem => Some(p.rss_bytes as f64),
                     Field::Growth => growth.map(|v| v as f64),
                     Field::Threads => Some(p.threads as f64),

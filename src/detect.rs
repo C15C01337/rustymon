@@ -45,6 +45,10 @@ impl Detector {
         }
     }
 
+    pub fn needs_two_rates(&self) -> bool {
+        self.policy.checks.iter().any(|c| c.needs_two_rates())
+    }
+
     pub fn list(&self, out: &mut impl Write, json: bool) -> io::Result<()> {
         if !json {
             writeln!(

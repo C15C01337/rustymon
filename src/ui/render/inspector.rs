@@ -63,8 +63,9 @@ fn metric(label: &'static str, value: impl ToString, color: Color) -> Line<'stat
 fn content(app: &App, p: &Process, side: bool, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let cpu = format!(
-        "{}%    {} CPU time",
+        "{}%   {} pp   {} time",
         percent(p.cpu_percent),
+        points(p.cpu_delta),
         age(p.cpu_time_us / 1_000_000)
     );
     let io = p.io_bytes_per_sec;

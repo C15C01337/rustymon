@@ -139,6 +139,9 @@ pub struct Process {
     pub handles: Option<u32>,
     // A missing value indicates a first observation, a reset or an inaccessible counter.
     pub cpu_percent: Option<f32>,
+    /// Difference between adjacent process rates, in percentage points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_delta: Option<f32>,
     pub rss_delta: Option<i64>,
     pub io_bytes_per_sec: Option<Io>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +272,10 @@ impl Host {
         } else {
             self.core_ids.binary_search(&id).ok()
         }
+    }
+
+    pub fn spiked(&self, id: u32) -> bool {
+        self.spikes.binary_search_by_key(&id, |s| s.core).is_ok()
     }
 
     pub fn load(&self, id: u32) -> Option<f32> {

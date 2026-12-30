@@ -74,7 +74,11 @@ impl Replay {
         if !matches!(frame.version, 1 | VERSION) {
             return Err(invalid("unsupported snapshot version"));
         }
+        frame.host.spikes.sort_unstable_by_key(|s| s.core);
         let host = &frame.host;
+        if host.spikes.windows(2).any(|p| p[0].core == p[1].core) {
+            return Err(invalid("duplicate CPU spike"));
+        }
         if !host.core_ids.is_empty()
             && (host.core_ids.len() != host.cores.len()
                 || host.core_ids.windows(2).any(|v| v[0] >= v[1]))

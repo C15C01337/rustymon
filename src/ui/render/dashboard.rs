@@ -413,7 +413,7 @@ fn core_grid(s: &mut Screen, app: &App, area: Rect, label: bool, hit: &mut HitMa
             break;
         }
         let id = host.core_id(i);
-        let spike = host.spikes.iter().any(|v| v.core == id);
+        let spike = host.spiked(id);
         if col != 0 {
             s.cell(x, row, "│", fg(BORDER));
         }

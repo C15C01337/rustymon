@@ -9,7 +9,7 @@ use crate::{
     capture::{Recorder, Source},
     detect::Detector,
     filter::{Filter, Watch},
-    format::{age, bytes, delta, percent, rate, utc},
+    format::{age, bytes, delta, percent, points, rate, utc},
     model::{CoreSpike, Event, Frame, Host, Platform, Process, ThreadGroup},
     scanner::{Options, Request, Scanner, SpikeRule},
     ui,
@@ -159,6 +159,7 @@ impl Args {
             }
             Some(d)
         };
+        let prime_changes = detector.as_ref().is_some_and(Detector::needs_two_rates);
         let options = Options {
             detector,
             cores_only,
@@ -188,7 +189,7 @@ impl Args {
         let source = Source::open(self.replay.as_deref(), options)?;
         let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
         if batch {
-            self.batch(source, recorder, &view)
+            self.batch(source, recorder, &view, prime_changes)
         } else {
             ui::run(self, source, recorder, view)
         }
@@ -199,6 +200,7 @@ impl Args {
         mut source: Source,
         mut recorder: Option<Recorder>,
         view: &View,
+        prime_changes: bool,
     ) -> io::Result<()> {
         let replay = self.replay.is_some();
         let interval = Duration::from_millis(self.interval);
@@ -210,7 +212,12 @@ impl Args {
         let req = self.request();
         if !replay && !self.instant {
             // One rate compares two counters. A spike compares two rates.
-            for _ in 0..=usize::from(self.spikes) {
+            let two_rates = prime_changes
+                || self.spikes
+                || view.sort == Sort::Rise
+                || view.filter.needs_two_rates()
+                || self.watch.as_ref().is_some_and(Watch::needs_two_rates);
+            for _ in 0..=usize::from(two_rates) {
                 let start = Instant::now();
                 source.next(&Request {
                     threads: self.threads,
@@ -447,13 +454,13 @@ impl Args {
         }
         writeln!(
             out,
-            "{:>8} {:>8} S {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} RISK  PROCESS",
-            "PID", "PPID", "CPU%", "RSS", "ΔRSS", "READ/s", "WRITE/s", "THR", "AGE"
+            "{:>8} {:>8} S {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} RISK  PROCESS",
+            "PID", "PPID", "CPU%", "ΔCPU", "RSS", "ΔRSS", "READ/s", "WRITE/s", "THR", "AGE"
         )?;
         for row in &rows {
             print_process(out, &frame.processes[row.index], row.depth, self.suspicious)?;
         }
-        if let Some(group) = thread_sample {
+        if let Some(group) = thread_sample.filter(|_| self.threads.is_some()) {
             writeln!(out, "Threads for PID {}", group.pid)?;
             writeln!(
                 out,
@@ -482,11 +489,12 @@ impl Args {
 fn print_process(out: &mut impl Write, p: &Process, depth: usize, explain: bool) -> io::Result<()> {
     writeln!(
         out,
-        "{:>8} {:>8} {} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} {:>4}  {}{}{}",
+        "{:>8} {:>8} {} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5} {:>7} {:>4}  {}{}{}",
         p.pid,
         p.ppid,
         p.state.code(),
         percent(p.cpu_percent),
+        points(p.cpu_delta),
         bytes(p.rss_bytes),
         delta(p.rss_delta),
         rate(p.io_bytes_per_sec.map(|io| io.read)),

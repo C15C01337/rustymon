@@ -11,6 +11,7 @@ use clap::ValueEnum;
 pub enum Sort {
     #[default]
     Cpu,
+    Rise,
     Risk,
     #[value(alias = "rss", alias = "memory")]
     Mem,
@@ -30,6 +31,7 @@ impl Sort {
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU%",
+            Self::Rise => "ΔCPU",
             Self::Risk => "RISK",
             Self::Mem => "RSS",
             Self::Growth => "ΔRSS",
@@ -63,6 +65,7 @@ impl Sort {
                 return optional(a.cpu_percent, b.cpu_percent, desc)
                     .then_with(|| b.rss_bytes.cmp(&a.rss_bytes));
             }
+            Self::Rise => return optional(a.cpu_delta, b.cpu_delta, desc),
             Self::Growth => return optional(ad, bd, desc),
             Self::Read | Self::Write | Self::Io => {
                 let value = |p: &Process| {

@@ -410,6 +410,10 @@ fn is_shell(name: &str) -> bool {
 }
 
 impl Check {
+    pub fn needs_two_rates(&self) -> bool {
+        matches!(&self.probe, Probe::Custom { filter, .. } if filter.needs_two_rates())
+    }
+
     pub fn matches(&self, p: &Process, parent: Option<&Process>) -> bool {
         match &self.probe {
             Probe::AppShell => parent.is_some_and(|parent| {

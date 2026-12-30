@@ -38,6 +38,15 @@ pub fn percent(pct: Option<f32>) -> CompactString {
     }
 }
 
+pub fn points(value: Option<f32>) -> CompactString {
+    match value {
+        None => "—".into(),
+        Some(n) if n.abs() < 0.05 => "·".into(),
+        Some(n) if n.abs() >= 1000.0 => format_compact!("{n:+.0}"),
+        Some(n) => format_compact!("{n:+.1}"),
+    }
+}
+
 pub fn rate(value: Option<u64>) -> CompactString {
     match value {
         None => "—".into(),

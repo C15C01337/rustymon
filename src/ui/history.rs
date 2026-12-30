@@ -75,6 +75,8 @@ impl Saved {
     pub fn row_count(&self) -> usize {
         self.readings.len()
             + self.metadata.events.len()
+            + self.metadata.host.cores.len()
+            + self.metadata.host.spikes.len()
             + self
                 .metadata
                 .thread_sample

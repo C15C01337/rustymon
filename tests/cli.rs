@@ -423,3 +423,32 @@ fn standalone_cores_skip_processes_but_recording_preserves_them_and_primes_spike
     assert!(!one["processes"].as_array().unwrap().is_empty());
     assert!(one["host"]["detection"].is_object());
 }
+
+#[test]
+fn change_rules_get_two_adjacent_rates_in_the_first_visible_sample() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rise.json");
+    let config = serde_json::json!({"rules":[
+        {"id":"observed","score":1,"reason":"A measured change","when":format!("pid:{} rise>=-100000pp",std::process::id())}
+    ]});
+    fs::write(&path, config.to_string()).unwrap();
+    let data = frames(&run(binary().arg("--rules").arg(&path).args([
+        "-j",
+        "--once",
+        "-i",
+        "75",
+        "-f",
+        "rule:observed",
+    ])));
+    assert_eq!(data[0]["processes"].as_array().unwrap().len(), 1);
+    assert!(data[0]["processes"][0]["cpu_delta"].is_number());
+    assert_eq!(
+        data[0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "alert")
+            .count(),
+        1
+    );
+}

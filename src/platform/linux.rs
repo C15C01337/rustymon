@@ -649,5 +649,13 @@ mod tests {
         assert!(collector.cache.is_empty());
         assert!(details(Key { start_id: 0, pid }).is_err());
         assert!(details(p.key()).unwrap().executable.is_some());
+        assert_eq!(image_path(p.key()), details(p.key()).unwrap().executable);
+        assert!(
+            image_path(Key {
+                start_id: p.start_id + 1,
+                pid: p.pid
+            })
+            .is_none()
+        );
     }
 }

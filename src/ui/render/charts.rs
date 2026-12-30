@@ -34,7 +34,7 @@ pub(super) fn load_chart(
         let Some(load) = core.map_or(h.cpu_percent, |id| h.load(id)) else {
             continue;
         };
-        let spike = core.is_some_and(|id| h.spikes.iter().any(|v| v.core == id));
+        let spike = core.is_some_and(|id| h.spiked(id));
         let color = if spike { CORAL } else { heat(Some(load)) };
         let height = (load.clamp(0.0, 100.0) * f32::from(area.height) * 0.08).round() as u16;
         let height = height.max(u16::from(load > 0.0));
@@ -59,7 +59,7 @@ pub(super) fn core_strip(s: &mut Screen, app: &App, id: u32, x: u16, y: u16, wid
         let Some(load) = host.load(id) else {
             continue;
         };
-        let spike = host.spikes.iter().any(|v| v.core == id);
+        let spike = host.spiked(id);
         let glyph = if spike {
             "▲"
         } else if load == 0.0 {

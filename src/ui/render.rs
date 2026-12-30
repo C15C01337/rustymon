@@ -21,7 +21,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Tab};
 use crate::{
-    format::{age, bytes, delta, percent, rate, utc},
+    format::{age, bytes, delta, percent, points, rate, utc},
     model::{EventKind, Key, Process, clean},
     view::Sort,
 };
@@ -409,6 +409,10 @@ const HELP: &[(&str, &str)] = &[
         "Totals of listed rows · RSS can count shared pages twice",
     ),
     ("v", "Jump from event to its snapshot  ·  Esc returns"),
+    (
+        "l / ΔCPU",
+        "Order by CPU change in percentage points · rise>30pp",
+    ),
     ("c m d i", "Order by CPU, RSS, RSS change or combined I/O"),
     ("p n a r", "PID, name, age or reverse  ·  click a column"),
     ("b", "Set or clear the RSS comparison baseline"),

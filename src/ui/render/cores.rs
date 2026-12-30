@@ -24,7 +24,7 @@ fn stats(app: &App, id: u32) -> Stats {
             total += n;
             count += 1;
         }
-        result.spikes += usize::from(host.spikes.iter().any(|s| s.core == id));
+        result.spikes += usize::from(host.spiked(id));
     }
     if count > 0 {
         result.avg = Some(total / count as f32);
@@ -314,7 +314,22 @@ fn busiest(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) {
         );
         if inner.width >= 64 {
             let x = inner.x + name_width + 19;
-            let w = (inner.width - name_width - 19) / 2;
+            let d = p.cpu_delta.unwrap_or_default();
+            s.right(
+                x,
+                y,
+                10,
+                format_compact!("{} pp", points(p.cpu_delta)),
+                fg(if d >= 30.0 {
+                    CORAL
+                } else if d > 0.0 {
+                    AMBER
+                } else {
+                    DIM
+                }),
+            );
+            let x = x + 12;
+            let w = (inner.right() - x) / 2;
             charts::meter(
                 s,
                 x,

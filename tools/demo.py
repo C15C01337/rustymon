@@ -83,6 +83,8 @@ def process(t, job, old):
         "virtual_bytes": int((2.5 * rss + 128) * MIB) if rss else 0, "handles": None,
         "io_bytes": counters, "cpu_percent": cpu, "rss_delta": growth, "io_bytes_per_sec": bandwidth,
     }
+    if old:
+        row["cpu_delta"] = round(cpu - old["cpu_percent"], 1)
     hits = [{"rule": rule, "score": score, "reason": reason}
             for start, rule, score, reason in FINDINGS.get(pid, []) if t >= start]
     if hits:

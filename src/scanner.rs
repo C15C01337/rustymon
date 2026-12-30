@@ -260,6 +260,10 @@ fn compare(current: &mut [Process], mut previous: &[Process], interval: Duration
                 .cpu_time_us
                 .checked_sub(old.cpu_time_us)
                 .map(|us| (us as f64 / (secs * 10_000.0)) as f32);
+            p.cpu_delta = p
+                .cpu_percent
+                .zip(old.cpu_percent)
+                .map(|(new, last)| new - last);
             p.io_bytes_per_sec = p.io_bytes.zip(old.io_bytes).and_then(|(now, prev)| {
                 Some(Io {
                     read: (now.read.checked_sub(prev.read)? as f64 / secs).round() as u64,
@@ -430,6 +434,34 @@ mod tests {
                 .unwrap()
                 .contains("observed_at")
         );
+    }
+
+    #[test]
+    fn process_rise_needs_two_rates_for_one_identity() {
+        let t = Duration::from_secs(1);
+        let first = process(7, 1);
+        let mut second = [Process {
+            cpu_time_us: 100_000,
+            ..process(7, 1)
+        }];
+        compare(&mut second, &[first], t);
+        assert_eq!(second[0].cpu_delta, None);
+        let mut third = [Process {
+            cpu_time_us: 1_200_000,
+            ..process(7, 1)
+        }];
+        compare(&mut third, &second, t);
+        assert_eq!(third[0].cpu_delta, Some(100.0));
+        assert!("rise>=90pp".parse::<Watch>().unwrap().matches(&third[0]));
+        let mut fourth = [Process {
+            cpu_time_us: 1_400_000,
+            ..process(7, 1)
+        }];
+        compare(&mut fourth, &third, t);
+        assert_eq!(fourth[0].cpu_delta, Some(-90.0));
+        let mut reset = [process(7, 2)];
+        compare(&mut reset, &fourth, t);
+        assert_eq!(reset[0].cpu_delta, None);
     }
 
     #[test]

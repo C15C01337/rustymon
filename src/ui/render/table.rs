@@ -88,6 +88,7 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
         include(Trend, 9);
     }
     include(Field(Ppid), 12);
+    include(Field(Rise), 24);
 
     // Preserve a useful name width, then spend spare columns on state labels,
     // CPU history and a little separation between numeric groups.
@@ -118,6 +119,7 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
         Field(State),
         Field(Risk),
         Field(Cpu),
+        Field(Rise),
         Trend,
         Field(Mem),
         Field(Growth),
@@ -350,6 +352,15 @@ fn metric(p: &Process, growth: Option<i64>, sort: Sort) -> (CompactString, Style
             }),
         ),
         Cpu => (percent(p.cpu_percent), fg(heat(p.cpu_percent))),
+        Rise => (
+            points(p.cpu_delta),
+            fg(match p.cpu_delta {
+                Some(d) if d >= 30.0 => CORAL,
+                Some(d) if d >= 1.0 => AMBER,
+                Some(d) if d <= -1.0 => GREEN,
+                _ => MUTE,
+            }),
+        ),
         Risk => match p.risk() {
             0 => ("·".into(), fg(MUTE)),
             n => (format_compact!("{n}"), bold(risk_color(n))),

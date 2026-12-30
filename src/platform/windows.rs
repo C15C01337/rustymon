@@ -462,6 +462,14 @@ mod tests {
         assert_eq!(group.entries.len(), p.threads as usize);
         assert!(p.io_bytes.is_some());
         assert!(details(p.key()).unwrap().executable.is_some());
+        assert_eq!(image_path(p.key()), details(p.key()).unwrap().executable);
+        assert!(
+            image_path(Key {
+                start_id: p.start_id + 1,
+                pid: p.pid
+            })
+            .is_none()
+        );
         assert!(
             details(Key {
                 pid: p.pid,

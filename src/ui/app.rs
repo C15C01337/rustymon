@@ -877,6 +877,7 @@ impl App {
                 };
             }
             Char('c') => self.sort(Sort::Cpu),
+            Char('l') => self.sort(Sort::Rise),
             Char('m') => self.sort(Sort::Mem),
             Char('i') => self.sort(Sort::Io),
             Char('p') => self.sort(Sort::Pid),
