@@ -91,6 +91,7 @@ impl Collector {
             return Err(nt_error("processor counters", status));
         }
         let count = used as usize / size_of::<CpuInfo>();
+        sample.host.core_ids.extend(0..count as u32);
         for c in self.cpu.get(..count).ok_or_else(invalid)? {
             let time = CpuTime {
                 total: (c.KernelTime + c.UserTime) as u64,

@@ -167,10 +167,29 @@ pub struct Event {
     pub process: Process,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoreSpike {
+    pub core: u32,
+    pub previous_percent: f32,
+    pub cpu_percent: f32,
+}
+
+impl CoreSpike {
+    pub fn rise(self) -> f32 {
+        self.cpu_percent - self.previous_percent
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Host {
     pub cpu_percent: Option<f32>,
     pub cores: Vec<Option<f32>>,
+    /// Logical processor IDs can have holes when Linux CPUs go offline.
+    /// Older recordings omit IDs and use array offsets instead.
+    #[serde(default)]
+    pub core_ids: Vec<u32>,
+    #[serde(default)]
+    pub spikes: Vec<CoreSpike>,
     pub memory_used: u64,
     pub memory_total: u64,
     pub uptime_secs: u64,
@@ -179,6 +198,25 @@ pub struct Host {
     #[serde(default)]
     pub cached_exits: u32,
     pub io_enabled: bool,
+}
+
+impl Host {
+    pub fn core_id(&self, i: usize) -> u32 {
+        self.core_ids.get(i).copied().unwrap_or(i as u32)
+    }
+
+    pub fn core_index(&self, id: u32) -> Option<usize> {
+        let i = id as usize;
+        if i < self.cores.len() && self.core_id(i) == id {
+            Some(i)
+        } else {
+            self.core_ids.binary_search(&id).ok()
+        }
+    }
+
+    pub fn load(&self, id: u32) -> Option<f32> {
+        self.cores.get(self.core_index(id)?).copied().flatten()
+    }
 }
 
 /// Collected only for an explicitly selected PID. Thread IDs can also be reused.

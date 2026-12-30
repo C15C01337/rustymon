@@ -9,8 +9,8 @@ use crate::{
     capture::{Recorder, Source},
     filter::{Filter, Watch},
     format::{age, bytes, delta, percent, rate, utc},
-    model::{Event, Frame, Host, Platform, Process, ThreadGroup},
-    scanner::{Request, Scanner},
+    model::{CoreSpike, Event, Frame, Host, Platform, Process, ThreadGroup},
+    scanner::{Options, Request, Scanner, SpikeRule},
     ui,
     view::{Sort, View},
 };
@@ -46,6 +46,18 @@ pub struct Args {
     /// Show sampled activity (seen, gone, renamed, CPU, growth and I/O)
     #[arg(short, long)]
     pub events: bool,
+    /// Show logical CPU load and spike markers
+    #[arg(long, conflicts_with_all = ["events","tree","threads","filter","bench"])]
+    pub cores: bool,
+    /// Stream only per-core spikes in batch mode
+    #[arg(long, conflicts_with_all = ["cores","events","tree","threads","filter","bench"])]
+    pub spikes: bool,
+    /// Minimum logical CPU percent for a spike
+    #[arg(long, default_value_t = SpikeRule::default().load, value_parser = clap::value_parser!(u8).range(1..=100), conflicts_with="replay")]
+    pub spike_at: u8,
+    /// Minimum increase in percentage points over one interval
+    #[arg(long, default_value_t = SpikeRule::default().rise, value_parser = clap::value_parser!(u8).range(1..=100), conflicts_with="replay")]
+    pub spike_rise: u8,
     /// Inspect one PID's threads, with CPU rates, in the TUI or batch output
     #[arg(long, value_name = "PID", conflicts_with = "events", value_parser = clap::value_parser!(u32).range(1..))]
     pub threads: Option<u32>,
@@ -107,8 +119,17 @@ impl Args {
         let workers = 1;
         let filter = Filter::parse(&self.filter)
             .map_err(|s| io::Error::new(io::ErrorKind::InvalidInput, s))?;
+        let options = Options {
+            io_enabled: !self.no_io,
+            workers,
+            fresh: self.fresh,
+            spike: SpikeRule {
+                load: self.spike_at,
+                rise: self.spike_rise,
+            },
+        };
         if let Some(n) = self.bench {
-            return benchmark(n, !self.no_io, workers, self.fresh, self.json);
+            return benchmark(n, options, self.json);
         }
         let view = View {
             filter,
@@ -117,9 +138,11 @@ impl Args {
             tree: self.tree,
             ..View::default()
         };
-        let source = Source::open(self.replay.as_deref(), !self.no_io, workers, self.fresh)?;
+        let source = Source::open(self.replay.as_deref(), options)?;
         let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
         let batch = self.once
+            || self.spikes
+            || self.cores
             || self.json
             || self.instant
             || self.count.is_some()
@@ -176,8 +199,92 @@ impl Args {
         Ok(())
     }
 
+    fn print_cores(&self, out: &mut impl Write, frame: &Frame, limit: usize) -> io::Result<()> {
+        let host = &frame.host;
+        let timestamp_ms = frame.timestamp_ms;
+        if self.spikes {
+            #[derive(serde::Serialize)]
+            struct SpikeLine<'a> {
+                timestamp_ms: u64,
+                #[serde(flatten)]
+                spike: &'a CoreSpike,
+            }
+            for spike in host.spikes.iter().take(limit) {
+                if self.json {
+                    serde_json::to_writer(
+                        &mut *out,
+                        &SpikeLine {
+                            timestamp_ms,
+                            spike,
+                        },
+                    )?;
+                    writeln!(out)?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} UTC  SPIKE  CPU {:>3}  {:>5.1}% → {:>5.1}%  +{:.1} pp",
+                        utc(timestamp_ms),
+                        spike.core,
+                        spike.previous_percent,
+                        spike.cpu_percent,
+                        spike.rise()
+                    )?;
+                }
+            }
+        } else if self.json {
+            #[derive(serde::Serialize)]
+            struct CoreLine<'a> {
+                timestamp_ms: u64,
+                cpu_percent: Option<f32>,
+                core_ids: Vec<u32>,
+                cores: &'a [Option<f32>],
+                spikes: Vec<&'a CoreSpike>,
+            }
+            let n = host.cores.len().min(limit);
+            let line = CoreLine {
+                timestamp_ms,
+                cpu_percent: host.cpu_percent,
+                core_ids: (0..n).map(|i| host.core_id(i)).collect(),
+                cores: &host.cores[..n],
+                spikes: host
+                    .spikes
+                    .iter()
+                    .filter(|s| host.core_index(s.core).is_some_and(|i| i < n))
+                    .collect(),
+            };
+            serde_json::to_writer(&mut *out, &line)?;
+            writeln!(out)?;
+        } else {
+            writeln!(
+                out,
+                "{} UTC  CPU {}%  ·  {} logical CPUs",
+                utc(timestamp_ms),
+                percent(host.cpu_percent),
+                host.cores.len()
+            )?;
+            for (i, &load) in host.cores.iter().take(limit).enumerate() {
+                let id = host.core_id(i);
+                let count = (load.unwrap_or_default() / 5.0).round() as usize;
+                write!(
+                    out,
+                    "CPU {id:>3}   {:>5}%  {:<20}",
+                    percent(load),
+                    "━".repeat(count.min(20))
+                )?;
+                if let Some(spike) = host.spikes.iter().find(|s| s.core == id) {
+                    write!(out, "  SPIKE +{:.1} pp", spike.rise())?;
+                }
+                writeln!(out)?;
+            }
+        }
+        Ok(())
+    }
+
     fn print(&self, out: &mut impl Write, frame: &Frame, view: &View) -> io::Result<()> {
         let limit = self.limit.map_or(usize::MAX, |v| v as usize);
+        if self.spikes || self.cores {
+            return self.print_cores(out, frame, limit);
+        }
         let events = || {
             frame.events.iter().filter(|e| {
                 self.threads.is_none_or(|pid| pid == e.process.pid)
@@ -321,8 +428,12 @@ fn print_process(out: &mut impl Write, p: &Process, depth: usize) -> io::Result<
     )
 }
 
-fn benchmark(n: u32, io_enabled: bool, workers: usize, fresh: bool, json: bool) -> io::Result<()> {
-    let mut scanner = Scanner::new(io_enabled, workers, fresh)?;
+fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
+    let io_enabled = options.io_enabled;
+    let fresh = options.fresh;
+    #[cfg(windows)]
+    let workers = options.workers;
+    let mut scanner = Scanner::new(options)?;
     #[cfg(target_os = "linux")]
     let workers = scanner.reader_count();
     let start = Instant::now();

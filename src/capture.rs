@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     model::{Frame, VERSION, clean},
-    scanner::{Request, Scanner},
+    scanner::{Options, Request, Scanner},
 };
 
 const MAX_LINE: u64 = 64 * 1024 * 1024;
@@ -19,21 +19,14 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn open(
-        replay: Option<&Path>,
-        io_enabled: bool,
-        workers: usize,
-        fresh: bool,
-    ) -> io::Result<Self> {
+    pub fn open(replay: Option<&Path>, options: Options) -> io::Result<Self> {
         match replay {
             Some(path) => Ok(Self::Replay(Replay {
                 file: BufReader::new(File::open(path)?),
                 line: String::new(),
                 number: 0,
             })),
-            None => Ok(Self::Live(Box::new(Scanner::new(
-                io_enabled, workers, fresh,
-            )?))),
+            None => Ok(Self::Live(Box::new(Scanner::new(options)?))),
         }
     }
 
@@ -80,6 +73,25 @@ impl Replay {
             .map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
         if frame.version != VERSION {
             return Err(invalid("unsupported snapshot version"));
+        }
+        let host = &frame.host;
+        if !host.core_ids.is_empty()
+            && (host.core_ids.len() != host.cores.len()
+                || host.core_ids.windows(2).any(|v| v[0] >= v[1]))
+        {
+            return Err(invalid("invalid logical CPU identities"));
+        }
+        if host
+            .cores
+            .iter()
+            .flatten()
+            .any(|v| !(0.0..=100.0).contains(v))
+            || host.spikes.iter().any(|s| {
+                host.load(s.core) != Some(s.cpu_percent)
+                    || !(0.0..s.cpu_percent).contains(&s.previous_percent)
+            })
+        {
+            return Err(invalid("invalid logical CPU reading"));
         }
         for p in frame
             .processes
@@ -142,7 +154,7 @@ mod tests {
         writer.append(&frame).unwrap();
         drop(writer);
         assert!(Recorder::create(&path).is_err());
-        let mut source = Source::open(Some(&path), false, 1, false).unwrap();
+        let mut source = Source::open(Some(&path), Options::default()).unwrap();
         let first = source.next(&Request::default()).unwrap().unwrap();
         assert_eq!(first.processes[0].pid, 2);
         assert_eq!(first.by_pid(10).unwrap().name, "�[H");
@@ -163,7 +175,7 @@ mod tests {
             serde_json::to_string(&fixture(&[(1, 0), (1, 1)])).unwrap(),
         ] {
             std::fs::write(&path, text).unwrap();
-            let mut source = Source::open(Some(&path), false, 1, false).unwrap();
+            let mut source = Source::open(Some(&path), Options::default()).unwrap();
             assert!(source.next(&Request::default()).is_err());
         }
     }

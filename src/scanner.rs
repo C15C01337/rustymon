@@ -6,7 +6,9 @@ use std::{
 
 use crate::{
     filter::Watch,
-    model::{Event, EventKind, Frame, Io, MIB, Platform, Process, ThreadGroup, VERSION},
+    model::{
+        CoreSpike, Event, EventKind, Frame, Host, Io, MIB, Platform, Process, ThreadGroup, VERSION,
+    },
     platform::{Collector, CpuTime, Sample},
 };
 
@@ -16,12 +18,43 @@ pub struct Request {
     pub watch: Option<Watch>,
 }
 
+#[derive(Clone, Copy)]
+pub struct SpikeRule {
+    pub load: u8,
+    pub rise: u8,
+}
+
+impl Default for SpikeRule {
+    fn default() -> Self {
+        Self { load: 75, rise: 30 }
+    }
+}
+
+pub struct Options {
+    pub io_enabled: bool,
+    pub workers: usize,
+    pub fresh: bool,
+    pub spike: SpikeRule,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            io_enabled: true,
+            workers: 1,
+            fresh: false,
+            spike: SpikeRule::default(),
+        }
+    }
+}
+
 /// Rate calculations use monotonic time. Wall time is strictly a display/recording label.
 pub struct Scanner {
     collector: Collector,
     previous: Option<(Instant, Arc<Frame>)>,
     cpu: CpuTime,
     cores: Vec<CpuTime>,
+    spike: SpikeRule,
     watch: Option<Watch>,
 }
 
@@ -31,9 +64,10 @@ impl Scanner {
         self.collector.reader_count()
     }
 
-    pub fn new(io_enabled: bool, workers: usize, fresh: bool) -> io::Result<Self> {
+    pub fn new(options: Options) -> io::Result<Self> {
         Ok(Self {
-            collector: Collector::new(io_enabled, workers, fresh)?,
+            collector: Collector::new(options.io_enabled, options.workers, options.fresh)?,
+            spike: options.spike,
             previous: None,
             cpu: CpuTime::default(),
             cores: Vec::new(),
@@ -67,11 +101,7 @@ impl Scanner {
         if let Some((then, before)) = &self.previous {
             interval = start.duration_since(*then);
             host.cpu_percent = utilization(cpu, self.cpu);
-            if self.cores.len() == cores.len() {
-                for ((pct, &now), &old) in host.cores.iter_mut().zip(&cores).zip(&self.cores) {
-                    *pct = utilization(now, old);
-                }
-            }
+            core_rates(&mut host, &cores, &before.host, &self.cores, self.spike);
             if let (Some(group), Some(old)) = (&mut thread_sample, &before.thread_sample) {
                 thread_rates(group, old, interval);
             }
@@ -102,6 +132,35 @@ impl Scanner {
         });
         self.previous = Some((start, Arc::clone(&frame)));
         Ok(frame)
+    }
+}
+
+// Align by OS ID, not by vector position. A CPU returning from hot-unplug
+// needs two fresh counters, and a spike needs two consecutive percentages.
+fn core_rates(
+    host: &mut Host,
+    cores: &[CpuTime],
+    previous: &Host,
+    old: &[CpuTime],
+    rule: SpikeRule,
+) {
+    for (i, &counter) in cores.iter().enumerate() {
+        let core = host.core_id(i);
+        let Some(j) = previous.core_index(core) else {
+            continue;
+        };
+        let load = utilization(counter, old[j]);
+        host.cores[i] = load;
+        if let (Some(cpu_percent), Some(previous_percent)) = (load, previous.load(core))
+            && cpu_percent >= f32::from(rule.load)
+            && cpu_percent - previous_percent >= f32::from(rule.rise)
+        {
+            host.spikes.push(CoreSpike {
+                core,
+                previous_percent,
+                cpu_percent,
+            });
+        }
     }
 }
 
@@ -216,6 +275,37 @@ fn compare(current: &mut [Process], mut previous: &[Process], interval: Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spikes_require_two_adjacent_rates_for_the_same_logical_cpu() {
+        let before = Host {
+            core_ids: vec![0, 2, 3, 4, 6],
+            cores: vec![Some(10.0), Some(45.0), Some(92.0), None, Some(2.0)],
+            ..Host::default()
+        };
+        let mut now = Host {
+            core_ids: vec![1, 2, 3, 4, 6],
+            cores: vec![None; 5],
+            ..Host::default()
+        };
+        let old = [CpuTime::default(); 5];
+        let counters = [0, 25, 0, 0, 32].map(|idle| CpuTime { total: 100, idle });
+        core_rates(&mut now, &counters, &before, &old, SpikeRule::default());
+        assert_eq!(
+            now.cores,
+            [None, Some(75.0), Some(100.0), Some(100.0), Some(68.0)]
+        );
+        assert_eq!(now.spikes.len(), 1);
+        assert_eq!(now.spikes[0].core, 2);
+        assert_eq!(now.spikes[0].rise(), 30.0);
+        assert_eq!(now.load(0), None);
+        assert_eq!(now.load(6), Some(68.0));
+        let legacy = Host {
+            cores: vec![Some(55.0)],
+            ..Host::default()
+        };
+        assert_eq!(legacy.load(0), Some(55.0));
+    }
 
     #[test]
     fn watches_only_emit_on_entry_or_new_identity() {
@@ -398,7 +488,11 @@ mod thread_tests {
     #[test]
     fn live_subprocess_appearance_and_removal_are_observed() {
         use std::process::{Command, Stdio};
-        let mut scanner = Scanner::new(false, 1, false).unwrap();
+        let mut scanner = Scanner::new(Options {
+            io_enabled: false,
+            ..Options::default()
+        })
+        .unwrap();
         scanner.next(&Request::default()).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "scanner::thread_tests::wait_for_parent"])

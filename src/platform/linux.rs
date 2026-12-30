@@ -132,12 +132,25 @@ impl Collector {
     pub fn sample(&mut self, thread_pid: Option<u32>) -> io::Result<Sample> {
         let mut sample = Sample::default();
         let stat = fs::read_to_string("/proc/stat")?;
-        let mut cpus = stat
-            .lines()
-            .take_while(|line| line.starts_with("cpu"))
-            .map(parse_cpu);
-        sample.cpu = cpus.next().flatten().ok_or_else(|| invalid("/proc/stat"))?;
-        sample.cores.extend(cpus.flatten());
+        let mut cpus = stat.lines().take_while(|line| line.starts_with("cpu"));
+        sample.cpu = cpus
+            .next()
+            .and_then(parse_cpu)
+            .ok_or_else(|| invalid("/proc/stat"))?;
+        for line in cpus {
+            let id = line[3..]
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or_else(|| invalid("/proc/stat CPU id"))?;
+            if sample.host.core_ids.last().is_some_and(|last| *last >= id) {
+                return Err(invalid("/proc/stat CPU order"));
+            }
+            sample.host.core_ids.push(id);
+            sample
+                .cores
+                .push(parse_cpu(line).ok_or_else(|| invalid("/proc/stat CPU counters"))?);
+        }
         (sample.host.memory_total, sample.host.memory_used) =
             parse_memory(&fs::read_to_string("/proc/meminfo")?)
                 .ok_or_else(|| invalid("/proc/meminfo"))?;

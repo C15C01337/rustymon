@@ -236,3 +236,45 @@ fn demo_replays_thread_history_and_a_disappearance() {
         assert!(f["processes"][0].get("observed_at").is_none());
     }
 }
+
+#[test]
+fn core_views_support_limits_sparse_ids_and_spike_replay() {
+    let data = frames(&run(
+        binary().args(["--cores", "--json", "-l", "1", "-i", "80"])
+    ));
+    assert_eq!(data[0]["core_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(data[0]["cores"].as_array().unwrap().len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cores.jsonl");
+    let mut snapshot = frames(&run(binary().args(["--instant", "-j", "-l", "1"]))).remove(0);
+    let host = &mut snapshot["host"];
+    host["core_ids"] = serde_json::json!([0, 7]);
+    host["cores"] = serde_json::json!([8, 93]);
+    host["spikes"] = serde_json::json!([{"core":7, "previous_percent":15,"cpu_percent":93}]);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let spikes = frames(&run(binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--json", "--spikes"])));
+    assert_eq!(spikes.len(), 1);
+    assert_eq!(spikes[0]["core"], 7);
+    assert_eq!(spikes[0]["cpu_percent"], 93.0);
+    assert_eq!(spikes[0]["timestamp_ms"], snapshot["timestamp_ms"]);
+    let limited = frames(&run(binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--json", "--cores", "-l", "1"])));
+    assert!(limited[0]["spikes"].as_array().unwrap().is_empty());
+    snapshot["host"]["core_ids"] = serde_json::json!([0, 0]);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert!(
+        !binary()
+            .arg("--replay")
+            .arg(&path)
+            .arg("--spikes")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
