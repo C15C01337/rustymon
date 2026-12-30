@@ -148,7 +148,8 @@ def check_review_and_spikes():
         tui.expect(b"RECENT SPIKES")
         tui.expect(b"END")
         tui.send(b",")
-        tui.expect(b"step spikes")
+        # Cursor-addressed diffs can reuse unchanged letters in "step spikes".
+        tui.expect(b"Space resumes")
         tui.send(b"v")
         tui.expect(b"PROCESS")
         tui.send(b"4")
