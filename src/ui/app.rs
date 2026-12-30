@@ -1,0 +1,877 @@
+use super::history::Saved;
+use std::{collections::VecDeque, sync::Arc};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::{
+    cli::Args,
+    filter::{Filter, Watch},
+    model::{Event, EventKind, Frame, Key, Process, clean},
+    platform::Details,
+    view::{Row, Sort, View},
+};
+
+// Both limits matter: high churn can fill an event log in just a few frames,
+// and the same duration of history can have wildly different costs across hosts.
+const MAX_ROWS: usize = 32_768;
+const MAX_EVENTS: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Processes,
+    Tree,
+    Activity,
+}
+
+impl Tab {
+    pub fn next(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Processes, false) | (Self::Activity, true) => Self::Tree,
+            (Self::Tree, false) | (Self::Processes, true) => Self::Activity,
+            _ => Self::Processes,
+        }
+    }
+}
+
+pub struct LogEntry {
+    pub sequence: u64,
+    pub timestamp: u64,
+    pub event: Event,
+}
+
+struct ActivityPosition {
+    serial: u64,
+    selected: usize,
+    query: String,
+    filter: Filter,
+}
+
+pub struct Editor {
+    pub text: String,
+    pub error: Option<String>,
+}
+
+pub struct App {
+    pub view: View,
+    pub tab: Tab,
+    pub history: VecDeque<Saved>,
+    snapshot: Arc<Frame>,
+    pub position: usize,
+    history_limit: usize,
+    history_rows: usize,
+    serial: u64,
+    pub log: VecDeque<LogEntry>,
+    context: Option<ActivityPosition>,
+    pub rows: Vec<Row>,
+    pub events: Vec<usize>,
+    pub selected: usize,
+    pub offset: usize,
+    pub visible: usize,
+    pub query: String,
+    pub watch: Option<Watch>,
+    pub editor: Option<Editor>,
+    pub interval_ms: u64,
+    pub paused: bool,
+    pub step: bool,
+    pub replay: bool,
+    pub recording: bool,
+    pub eof: bool,
+    pub help: bool,
+    pub help_scroll: usize,
+    pub show_cores: bool,
+    pub inspect: bool,
+    pub thread_view: bool,
+    pub detail_scroll: usize,
+    pub follow: Option<Key>,
+    pub baseline: Option<Arc<Frame>>,
+    pub details: Option<(Key, Result<Details, String>)>,
+    pub notice: Option<String>,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(args: &Args, view: View, first: Arc<Frame>) -> Self {
+        let mut app = Self {
+            view,
+            tab: if args.events {
+                Tab::Activity
+            } else if args.tree {
+                Tab::Tree
+            } else {
+                Tab::Processes
+            },
+            history: VecDeque::new(),
+            snapshot: first.clone(),
+            position: 0,
+            history_limit: args.history as usize,
+            history_rows: 0,
+            serial: 0,
+            log: VecDeque::new(),
+            context: None,
+            rows: Vec::new(),
+            events: Vec::new(),
+            selected: 0,
+            offset: 0,
+            visible: 1,
+            query: clean(&args.filter).into(),
+            watch: args.watch.clone(),
+            editor: None,
+            interval_ms: args.interval,
+            paused: false,
+            step: false,
+            replay: args.replay.is_some(),
+            recording: args.record.is_some(),
+            eof: false,
+            help: false,
+            help_scroll: 0,
+            show_cores: false,
+            inspect: false,
+            thread_view: false,
+            detail_scroll: 0,
+            follow: None,
+            baseline: None,
+            details: None,
+            notice: None,
+            quit: false,
+        };
+        app.push(first);
+        if let Some(pid) = args.threads {
+            if let Some(index) = app
+                .rows
+                .iter()
+                .position(|r| app.current().processes[r.index].pid == pid)
+            {
+                app.select(index);
+                app.toggle_threads();
+            } else {
+                app.notice = Some(format!("PID {pid} is not visible"));
+            }
+        }
+        app
+    }
+
+    pub fn current(&self) -> &Frame {
+        &self.snapshot
+    }
+
+    pub fn move_to(&mut self, position: usize) {
+        if position != self.position {
+            self.position = position;
+            self.snapshot = Arc::new(self.history[position].restore());
+        }
+    }
+
+    pub fn at_latest(&self) -> bool {
+        self.position + 1 == self.history.len()
+    }
+
+    pub fn push(&mut self, frame: Arc<Frame>) {
+        self.serial += 1;
+        // Keep the selected activity stable when the user is looking further back.
+        let anchor = if self.tab == Tab::Activity && (self.selected != 0 || self.inspect) {
+            self.selected_event()
+                .map(|e| (e.sequence, e.event.process.key(), e.event.kind))
+        } else {
+            None
+        };
+        for event in &frame.events {
+            if self.log.len() == MAX_EVENTS {
+                self.log.pop_front();
+            }
+            self.log.push_back(LogEntry {
+                sequence: self.serial,
+                timestamp: frame.timestamp_ms,
+                event: event.clone(),
+            });
+        }
+        if !self.view.folded.is_empty() {
+            self.view.folded.retain(|&k| frame.lookup(k).is_some());
+        }
+        if let Some((key, _)) = self.details.as_ref()
+            && self.current().lookup(*key).map(|p| &p.name) != frame.lookup(*key).map(|p| &p.name)
+        {
+            self.details = None;
+        }
+        let saved = Saved::capture(&frame, self.history.back());
+        self.history_rows += saved.row_count();
+        self.history.push_back(saved);
+        if !self.paused || self.step {
+            self.position = self.history.len() - 1;
+            self.snapshot = frame;
+        }
+        self.step = false;
+        while self.history.len() > self.history_limit
+            || (self.history.len() > 1 && self.history_rows > MAX_ROWS)
+        {
+            let old = self.history.pop_front().unwrap();
+            self.history_rows -= old.row_count();
+            if self.position == 0 {
+                self.snapshot = Arc::new(self.history[0].restore());
+            } else {
+                self.position -= 1;
+            }
+        }
+        self.rebuild();
+        if let Some(anchor) = anchor {
+            if let Some(i) = self.events.iter().position(|&index| {
+                let e = &self.log[index];
+                (e.sequence, e.event.process.key(), e.event.kind) == anchor
+            }) {
+                self.selected = i;
+            } else {
+                self.inspect = false;
+            }
+        }
+    }
+
+    pub fn rebuild(&mut self) {
+        self.rows.clear();
+        self.events.clear();
+        if self.tab == Tab::Activity {
+            let serial = self.serial - (self.history.len() - self.position - 1) as u64;
+            self.events.extend(
+                self.log
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter_map(|(index, entry)| {
+                        let p = &entry.event.process;
+                        (entry.sequence <= serial
+                            && self
+                                .view
+                                .filter
+                                .matches(p, Some(entry.event.kind), p.rss_delta))
+                        .then_some(index)
+                    }),
+            );
+        } else {
+            self.rows = self.view.rows(self.current(), self.baseline.as_deref());
+            if let Some(key) = self.follow {
+                if let Some(i) = self
+                    .rows
+                    .iter()
+                    .position(|r| self.current().processes[r.index].key() == key)
+                {
+                    self.selected = i;
+                } else {
+                    self.follow = None;
+                    self.inspect = false;
+                    self.notice = Some(format!("PID {} is no longer visible", key.pid));
+                }
+            }
+        }
+        self.selected = self.selected.min(self.len().saturating_sub(1));
+        if self.len() == 0 {
+            self.inspect = false;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.tab == Tab::Activity {
+            self.events.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    pub fn selected_event(&self) -> Option<&LogEntry> {
+        self.events.get(self.selected).map(|&i| &self.log[i])
+    }
+
+    pub fn process(&self) -> Option<&Process> {
+        if self.tab == Tab::Activity {
+            self.selected_event().map(|e| &e.event.process)
+        } else {
+            self.rows
+                .get(self.selected)
+                .map(|row| &self.current().processes[row.index])
+        }
+    }
+
+    pub fn details_key(&self) -> Option<Key> {
+        if self.inspect
+            && !self.thread_view
+            && !self.replay
+            && self.at_latest()
+            && !self.paused
+            && self.tab != Tab::Activity
+        {
+            self.process().map(Process::key)
+        } else {
+            None
+        }
+    }
+
+    pub fn ensure_visible(&mut self, height: usize) {
+        self.visible = height.max(1);
+        self.offset = self
+            .offset
+            .min(self.len().saturating_sub(self.visible))
+            .min(self.selected)
+            .max((self.selected + 1).saturating_sub(self.visible));
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.detail_scroll = 0;
+        self.selected = index.min(self.len().saturating_sub(1));
+        if self.tab != Tab::Activity && (self.follow.is_some() || self.inspect) {
+            self.follow = self.process().map(Process::key);
+        }
+    }
+
+    pub fn move_by(&mut self, by: isize) {
+        self.select(self.selected.saturating_add_signed(by));
+    }
+
+    fn reset_selection(&mut self) {
+        self.follow = None;
+        self.inspect = false;
+        self.selected = 0;
+        self.offset = 0;
+        self.details = None;
+    }
+
+    pub fn switch(&mut self, tab: Tab) {
+        if tab == Tab::Activity && self.context.is_some() {
+            self.back_to_activity();
+            return;
+        }
+        self.tab = tab;
+        if tab == Tab::Activity {
+            self.view.root = None;
+        }
+        self.view.tree = tab == Tab::Tree;
+        self.reset_selection();
+        self.rebuild();
+    }
+
+    pub fn sort(&mut self, sort: Sort) {
+        if self.tab == Tab::Activity {
+            return;
+        }
+        self.view.reverse = self.view.sort == sort && !self.view.reverse;
+        self.view.sort = sort;
+        self.selected = 0;
+        self.rebuild();
+    }
+
+    pub fn thread_pid(&self) -> Option<u32> {
+        if self.inspect && self.thread_view && !self.replay && self.tab != Tab::Activity {
+            self.process().map(|p| p.pid)
+        } else {
+            None
+        }
+    }
+
+    fn toggle_threads(&mut self) {
+        if self.tab == Tab::Activity {
+            return;
+        }
+        if !self.inspect {
+            self.toggle_inspector();
+        }
+        if self.inspect {
+            self.thread_view = !self.thread_view;
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub fn toggle_inspector(&mut self) {
+        self.thread_view = false;
+        self.detail_scroll = 0;
+        self.inspect = !self.inspect && self.process().is_some();
+        if self.tab != Tab::Activity {
+            self.follow = self.inspect.then(|| self.process().unwrap().key());
+        }
+        self.details = None;
+    }
+
+    fn jump_to_parent(&mut self) {
+        let key = self
+            .process()
+            .and_then(|p| self.current().parent(p))
+            .map(Process::key);
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| Some(self.current().processes[r.index].key()) == key)
+        {
+            self.select(i);
+        } else {
+            self.notice = Some("No visible parent".into());
+        }
+    }
+
+    pub fn toggle_fold(&mut self) {
+        if self.tab == Tab::Tree && self.rows.get(self.selected).is_some_and(|r| r.has_children) {
+            let key = self.process().unwrap().key();
+            if !self.view.folded.remove(&key) {
+                self.view.folded.insert(key);
+            }
+            self.rebuild();
+        }
+    }
+
+    fn toggle_branch(&mut self) {
+        if self.tab == Tab::Activity {
+            return;
+        }
+        let selected = self.process().map(Process::key);
+        if self.view.root.take().is_none()
+            && let Some(root) = selected
+        {
+            self.view.root = Some(root);
+            self.view.folded.remove(&root);
+        }
+        self.rebuild();
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|row| Some(self.current().processes[row.index].key()) == selected)
+        {
+            self.select(i);
+        }
+    }
+
+    pub fn in_context(&self) -> bool {
+        self.context.is_some()
+    }
+
+    fn position_of(&self, serial: u64) -> Option<usize> {
+        let offset = usize::try_from(self.serial.checked_sub(serial)?).ok()?;
+        self.history.len().checked_sub(offset.checked_add(1)?)
+    }
+
+    fn open_event(&mut self) {
+        let Some(entry) = self.selected_event() else {
+            return;
+        };
+        let key = entry.event.process.key();
+        // A disappearance refers to the last frame that still contained the process.
+        let serial = entry
+            .sequence
+            .saturating_sub(u64::from(entry.event.kind == EventKind::Gone));
+        let Some(target) = self
+            .position_of(serial)
+            .filter(|&i| self.history[i].metrics(key).is_some())
+        else {
+            self.notice = Some("Snapshot outside history · Enter shows the saved event".into());
+            return;
+        };
+        self.paused = true;
+        self.step = false;
+        self.context = Some(ActivityPosition {
+            serial: self.serial - (self.history.len() - 1 - self.position) as u64,
+            selected: self.selected,
+            query: std::mem::take(&mut self.query),
+            filter: std::mem::take(&mut self.view.filter),
+        });
+        self.move_to(target);
+        self.switch(Tab::Processes);
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| self.current().processes[r.index].key() == key)
+        {
+            self.select(i);
+            self.toggle_inspector();
+        }
+    }
+
+    fn back_to_activity(&mut self) {
+        let Some(saved) = self.context.take() else {
+            return;
+        };
+        self.query = saved.query;
+        self.view.filter = saved.filter;
+        if let Some(i) = self.position_of(saved.serial) {
+            self.move_to(i);
+        }
+        self.switch(Tab::Activity);
+        self.select(saved.selected);
+    }
+
+    fn toggle_watch(&mut self) {
+        if self.replay {
+            self.notice = Some("Watches are available during live collection".into());
+        } else if self.watch.take().is_some() {
+            self.notice = Some("Watch cleared".into());
+        } else {
+            match self.query.parse::<Watch>() {
+                Ok(watch) => {
+                    self.watch = Some(watch);
+                    self.notice =
+                        Some("Watch armed · Esc clears the filter · w stops watching".into());
+                }
+                Err(why) => self.notice = Some(why),
+            }
+        }
+    }
+
+    fn pause(&mut self) {
+        if self.eof && self.at_latest() {
+            self.notice = Some("End of recording · ← steps back".into());
+            return;
+        }
+        if self.in_context() {
+            self.back_to_activity();
+        }
+        self.paused = !self.paused;
+        self.step = false;
+        if !self.paused && !self.replay {
+            self.move_to(self.history.len() - 1);
+            self.rebuild();
+        }
+    }
+
+    pub fn seek(&mut self, forward: bool) {
+        self.paused = true;
+        if forward && self.at_latest() {
+            self.step = !self.eof;
+        } else {
+            self.move_to(if forward {
+                self.position + 1
+            } else {
+                self.position.saturating_sub(1)
+            });
+            self.step = false;
+            self.rebuild();
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Some(editor) = &mut self.editor {
+            let available = 512usize.saturating_sub(editor.text.chars().count());
+            editor
+                .text
+                .extend(text.chars().filter(|c| !c.is_control()).take(available));
+            self.edit_changed();
+        }
+    }
+
+    fn edit_changed(&mut self) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        match Filter::parse(&editor.text) {
+            Ok(filter) => {
+                editor.error = None;
+                self.view.filter = filter;
+                self.reset_selection();
+                self.rebuild();
+            }
+            Err(error) => editor.error = Some(error),
+        }
+    }
+
+    fn edit_key(&mut self, key: KeyEvent) {
+        let editor = self.editor.as_mut().unwrap();
+        match key.code {
+            KeyCode::Esc => {
+                self.editor = None;
+                self.view.filter = Filter::parse(&self.query).unwrap_or_default();
+                self.rebuild();
+                return;
+            }
+            KeyCode::Enter => {
+                if editor.error.is_none() {
+                    self.query = clean(&self.editor.take().unwrap().text).into();
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                editor.text.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.text.clear()
+            }
+            KeyCode::Char(c) if !c.is_control() && editor.text.len() < 512 => editor.text.push(c),
+            _ => return,
+        }
+        self.edit_changed();
+    }
+
+    pub fn key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        self.notice = None;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, Char('c' | 'C')) {
+            self.quit = true;
+            return;
+        }
+        if self.editor.is_some() {
+            self.edit_key(key);
+            return;
+        }
+        if self.help {
+            match key.code {
+                Down | Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
+                Up | Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                Esc | Char('?' | 'q') | F(1) => self.help = false,
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            Char('q') | F(10) => self.quit = true,
+            Char('?') | F(1) => {
+                self.help = true;
+                self.help_scroll = 0;
+            }
+            Esc | Char('v') if self.in_context() => self.back_to_activity(),
+            Char('v') => self.open_event(),
+            Esc if self.inspect => self.toggle_inspector(),
+            Esc if !self.query.is_empty() => {
+                self.view.filter = Filter::default();
+                self.query.clear();
+                self.reset_selection();
+                self.rebuild();
+            }
+            Esc if self.view.root.is_some() => self.toggle_branch(),
+            Esc => {
+                self.follow = None;
+                self.notice = None;
+            }
+            Char('/') | F(3) => {
+                self.editor = Some(Editor {
+                    text: self.query.clone(),
+                    error: None,
+                })
+            }
+            Char(' ') => self.pause(),
+            Left => self.seek(false),
+            Right => self.seek(true),
+            Char('+' | '=') => self.interval_ms = (self.interval_ms / 2).max(50),
+            Char('-') => self.interval_ms = (self.interval_ms * 2).min(60000),
+            Up | Char('k') => self.move_by(-1),
+            Down | Char('j') => self.move_by(1),
+            PageDown => self.move_by(self.visible as isize),
+            PageUp => self.move_by(-(self.visible as isize)),
+            Char('g') | Home => self.select(0),
+            Char('G') | End => self.select(usize::MAX),
+            Enter if self.inspect && self.thread_view => self.toggle_threads(),
+            Enter => self.toggle_inspector(),
+            Char('T') => self.toggle_threads(),
+            KeyCode::Tab => self.switch(self.tab.next(false)),
+            BackTab => self.switch(self.tab.next(true)),
+            Char('1') => self.switch(self::Tab::Processes),
+            Char('2') => self.switch(self::Tab::Tree),
+            Char('3') => self.switch(self::Tab::Activity),
+            Char('t') | F(5) => self.switch(if self.tab == self::Tab::Tree {
+                self::Tab::Processes
+            } else {
+                self::Tab::Tree
+            }),
+            Char('e') => self.switch(if self.tab == self::Tab::Activity {
+                self::Tab::Processes
+            } else {
+                self::Tab::Activity
+            }),
+            Char('w') => self.toggle_watch(),
+            Char('z') => self.toggle_fold(),
+            Char('s') => self.toggle_branch(),
+            Char('u') => self.jump_to_parent(),
+            Char('[') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+            Char(']') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_add(1),
+            Char('h') => self.show_cores = !self.show_cores,
+            Char('b') if self.tab != self::Tab::Activity => {
+                self.baseline = if self.baseline.is_none() {
+                    Some(self.snapshot.clone())
+                } else {
+                    None
+                };
+                self.rebuild();
+            }
+            Char('f') if self.tab != self::Tab::Activity => {
+                self.follow = if self.follow.is_some() {
+                    self.inspect = false;
+                    None
+                } else {
+                    self.process().map(Process::key)
+                };
+            }
+            Char('c') => self.sort(Sort::Cpu),
+            Char('m') => self.sort(Sort::Mem),
+            Char('i') => self.sort(Sort::Io),
+            Char('p') => self.sort(Sort::Pid),
+            Char('a') => self.sort(Sort::Age),
+            Char('d') => self.sort(Sort::Growth),
+            Char('n') => self.sort(Sort::Name),
+            Char('r') => {
+                self.view.reverse = !self.view.reverse;
+                self.selected = 0;
+                self.rebuild();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::fixture;
+    use clap::Parser;
+
+    fn app() -> App {
+        let args = Args::parse_from(["rustymon", "--history", "3"]);
+        App::new(
+            &args,
+            View::default(),
+            Arc::new(fixture(&[(1, 0), (2, 1), (3, 1)])),
+        )
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::empty()));
+    }
+
+    #[test]
+    fn selection_follows_instance_and_stops_on_reuse() {
+        let mut a = app();
+        assert_eq!(a.process().unwrap().pid, 3);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.inspect);
+        let key = a.details_key().unwrap();
+        let mut current = a.current().clone();
+        current.processes[2].cpu_percent = Some(0.0);
+        a.push(Arc::new(current.clone()));
+        assert_eq!(a.selected, 2);
+        assert_eq!(a.process().unwrap().key(), key);
+        current.processes[2].start_id += 1;
+        a.push(Arc::new(current));
+        assert!(!a.inspect);
+        assert_eq!(a.follow, None);
+        assert!(a.notice.is_some());
+    }
+
+    #[test]
+    fn branch_preserves_selection_until_exit_and_clears_on_escape() {
+        let mut a = app();
+        press(&mut a, KeyCode::Char('s'));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a.process().unwrap().pid, 3);
+        a.switch(Tab::Tree);
+        assert_eq!(a.len(), 1);
+        let mut changed = a.current().clone();
+        changed.processes[2].start_id += 1;
+        a.push(Arc::new(changed));
+        assert_eq!(a.len(), 0);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.len(), 3);
+    }
+
+    #[test]
+    fn past_frames_hide_future_events_and_never_query_the_current_os() {
+        let mut a = app();
+        for id in 1..5 {
+            let mut f = fixture(&[(id, 0)]);
+            f.timestamp_ms = id as u64;
+            f.events.push(Event {
+                kind: EventKind::Seen,
+                process: f.processes[0].clone(),
+            });
+            a.push(Arc::new(f));
+        }
+        assert_eq!(a.history.len(), 3);
+        a.seek(false);
+        assert_eq!(a.current().timestamp_ms, 3);
+        a.toggle_inspector();
+        assert!(a.details_key().is_none());
+        a.switch(Tab::Activity);
+        assert_eq!(a.selected_event().unwrap().timestamp, 3);
+        assert_eq!(a.len(), 3);
+        a.seek(false);
+        a.seek(false);
+        assert_eq!(a.selected_event().unwrap().timestamp, 2);
+        a.pause();
+        assert!(a.at_latest());
+        assert_eq!(a.current().timestamp_ms, 4);
+        a.switch(Tab::Processes);
+        a.replay = true;
+        a.toggle_inspector();
+        assert!(a.details_key().is_none());
+    }
+
+    #[test]
+    fn pause_while_a_request_is_pending_does_not_advance_until_step() {
+        let mut a = app();
+        let first = a.current().timestamp_ms;
+        a.pause();
+        let mut f = fixture(&[(1, 0)]);
+        f.timestamp_ms = 23;
+        a.push(Arc::new(f.clone()));
+        assert_eq!(a.current().timestamp_ms, first);
+        a.seek(true);
+        assert_eq!(a.current().timestamp_ms, 23);
+        assert!(a.paused);
+        a.seek(true);
+        assert!(a.step);
+        f.timestamp_ms = 42;
+        a.push(Arc::new(f));
+        assert_eq!(a.current().timestamp_ms, 42);
+        assert!(a.paused && !a.step);
+    }
+
+    #[test]
+    fn editing_invalid_filters_is_reversible() {
+        let mut a = app();
+        press(&mut a, KeyCode::Char('/'));
+        a.paste("pid:2");
+        assert_eq!(a.len(), 1);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('/'));
+        a.paste(" mem>");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.editor.as_ref().unwrap().error.is_some());
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.process().unwrap().pid, 2);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.len(), 3);
+        press(&mut a, KeyCode::Char('/'));
+        a.paste("nothing");
+        a.toggle_inspector();
+        assert_eq!(a.len(), 0);
+        assert!(!a.inspect);
+    }
+
+    #[test]
+    fn baseline_survives_history_eviction_and_can_be_cleared() {
+        let mut a = app();
+        press(&mut a, KeyCode::Char('b'));
+        for _ in 0..8 {
+            let mut f = a.current().clone();
+            f.processes[0].rss_bytes += 100;
+            a.push(Arc::new(f));
+        }
+        a.sort(Sort::Growth);
+        assert_eq!(a.rows[0].growth, Some(800));
+        press(&mut a, KeyCode::Char('b'));
+        assert!(a.rows[0].growth.is_none());
+    }
+    #[test]
+    fn jump_from_gone_event_checks_identity_and_restores_the_activity_filter() {
+        let mut a = app();
+        let gone = a.current().processes[1].clone();
+        let mut f = fixture(&[(1, 0), (2, 1)]);
+        f.processes[1].start_id = 2;
+        f.events.push(Event {
+            kind: EventKind::Gone,
+            process: gone.clone(),
+        });
+        a.push(Arc::new(f));
+        a.switch(Tab::Activity);
+        press(&mut a, KeyCode::Char('/'));
+        a.paste("event:gone");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('v'));
+        assert_eq!(a.tab, Tab::Processes);
+        assert!(a.paused && a.in_context());
+        assert_eq!(a.process().unwrap().key(), gone.key());
+        assert!(a.details_key().is_none());
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.tab, Tab::Activity);
+        assert_eq!(a.query, "event:gone");
+        assert_eq!(a.len(), 1);
+        assert!(a.at_latest());
+    }
+}

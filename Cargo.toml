@@ -1,0 +1,49 @@
+[package]
+name = "rustymon"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A native process monitor with a live terminal dashboard and rewindable activity history"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+compact_str = { version = "0.9", features = ["serde"] }
+crossterm = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Use the poll-based reader. The default Mio reader in Crossterm 0.29
+# retries a zero-byte terminal read indefinitely after a PTY hangup.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
+libc = "0.2"
+signal-hook = "0.3.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

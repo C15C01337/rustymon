@@ -1,0 +1,163 @@
+//! Newline-delimited snapshots. Read at most one frame into memory at a time.
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    path::Path,
+    sync::Arc,
+};
+
+use crate::{
+    model::{Frame, VERSION, clean},
+    scanner::{Request, Scanner},
+};
+
+const MAX_LINE: u64 = 64 * 1024 * 1024;
+
+pub enum Source {
+    Live(Box<Scanner>),
+    Replay(Replay),
+}
+
+impl Source {
+    pub fn open(replay: Option<&Path>, io_enabled: bool, workers: usize) -> io::Result<Self> {
+        match replay {
+            Some(path) => Ok(Self::Replay(Replay {
+                file: BufReader::new(File::open(path)?),
+                line: String::new(),
+                number: 0,
+            })),
+            None => Ok(Self::Live(Box::new(Scanner::new(io_enabled, workers)?))),
+        }
+    }
+
+    pub fn next(&mut self, req: &Request) -> io::Result<Option<Arc<Frame>>> {
+        match self {
+            Self::Live(scanner) => scanner.next(req).map(Some),
+            Self::Replay(reader) => reader.next(),
+        }
+    }
+}
+
+pub struct Replay {
+    file: BufReader<File>,
+    line: String,
+    number: u64,
+}
+
+impl Replay {
+    fn next(&mut self) -> io::Result<Option<Arc<Frame>>> {
+        self.line.clear();
+        let n = (&mut self.file)
+            .take(MAX_LINE + 1)
+            .read_line(&mut self.line)?;
+        if n == 0 {
+            if self.number == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty recording",
+                ));
+            }
+            return Ok(None);
+        }
+        self.number += 1;
+        let invalid = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("recording line {}: {why}", self.number),
+            )
+        };
+        if n as u64 > MAX_LINE {
+            return Err(invalid("frame exceeds 64 MiB"));
+        }
+        let mut frame: Frame = serde_json::from_str(&self.line)
+            .map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
+        if frame.version != VERSION {
+            return Err(invalid("unsupported snapshot version"));
+        }
+        for p in frame
+            .processes
+            .iter_mut()
+            .chain(frame.events.iter_mut().map(|e| &mut e.process))
+        {
+            p.name = clean(&p.name);
+        }
+        if let Some(group) = &mut frame.thread_sample {
+            for t in &mut group.entries {
+                t.name = clean(&t.name);
+            }
+        }
+        frame.processes.sort_unstable_by_key(|p| p.pid);
+        if frame
+            .processes
+            .windows(2)
+            .any(|pair| pair[0].pid == pair[1].pid)
+        {
+            return Err(invalid("duplicate PID"));
+        }
+        Ok(Some(Arc::new(frame)))
+    }
+}
+
+pub struct Recorder(BufWriter<File>);
+
+impl Recorder {
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        Ok(Self(BufWriter::with_capacity(64 * 1024, opts.open(path)?)))
+    }
+
+    pub fn append(&mut self, frame: &Frame) -> io::Result<()> {
+        serde_json::to_writer(&mut self.0, frame)?;
+        self.0.write_all(b"\n")?;
+        self.0.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::fixture;
+
+    #[test]
+    fn recording_round_trip_sanitizes_sorts_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.jsonl");
+        let mut frame = fixture(&[(10, 0), (2, 0)]);
+        frame.processes[0].name = "\u{1b}[H".into();
+        let mut writer = Recorder::create(&path).unwrap();
+        writer.append(&frame).unwrap();
+        writer.append(&frame).unwrap();
+        drop(writer);
+        assert!(Recorder::create(&path).is_err());
+        let mut source = Source::open(Some(&path), false, 1).unwrap();
+        let first = source.next(&Request::default()).unwrap().unwrap();
+        assert_eq!(first.processes[0].pid, 2);
+        assert_eq!(first.by_pid(10).unwrap().name, "�[H");
+        assert!(source.next(&Request::default()).unwrap().is_some());
+        assert!(source.next(&Request::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_bad_input_instead_of_showing_partial_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("in.jsonl");
+        let mut frame = fixture(&[]);
+        frame.version = VERSION + 1;
+        for text in [
+            String::new(),
+            "{".into(),
+            serde_json::to_string(&frame).unwrap(),
+            serde_json::to_string(&fixture(&[(1, 0), (1, 1)])).unwrap(),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let mut source = Source::open(Some(&path), false, 1).unwrap();
+            assert!(source.next(&Request::default()).is_err());
+        }
+    }
+}

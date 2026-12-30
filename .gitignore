@@ -1,0 +1,6 @@
+/target/
+*.jsonl
+*.ndjson
+*.profraw
+__pycache__/
+!examples/demo.jsonl

@@ -1,0 +1,238 @@
+//! These exercise the built executable, native counters and JSONL interchange.
+use serde_json::Value;
+use std::{
+    fs,
+    process::{Command, Output},
+};
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustymon"))
+}
+
+fn run(command: &mut Command) -> Output {
+    let output = command.output().expect("start rustymon");
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn frames(output: &Output) -> Vec<Value> {
+    std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+#[test]
+fn batch_sees_parent_process_and_measures_its_threads() {
+    let pid = std::process::id();
+    let output = run(binary().args([
+        "--threads",
+        &pid.to_string(),
+        "--json",
+        "--interval",
+        "100",
+        "--count",
+        "2",
+    ]));
+    let data = frames(&output);
+    assert_eq!(data.len(), 2);
+    for frame in &data {
+        let processes = frame["processes"].as_array().unwrap();
+        assert_eq!(processes.len(), 1);
+        let p = &processes[0];
+        assert_eq!(p["pid"], pid);
+        assert!(p["cpu_percent"].is_number());
+        assert!(p["threads"].as_u64().unwrap() >= 1);
+        assert_eq!(p["start_id"], frame["thread_sample"]["start_id"]);
+        assert_eq!(p["pid"], frame["thread_sample"]["pid"]);
+        let threads = frame["thread_sample"]["entries"].as_array().unwrap();
+        assert!(threads.iter().any(|t| t["cpu_percent"].is_number()));
+        assert!(frame["host"]["memory_total"].as_u64().unwrap() > 0);
+        assert!(frame["host"]["cpu_percent"].is_number());
+    }
+}
+
+#[test]
+fn capture_precedes_filtering_and_replays_without_live_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.jsonl");
+    let output = run(binary()
+        .args([
+            "--count",
+            "2",
+            "-i",
+            "50",
+            "--no-io",
+            "--instant",
+            "--json",
+            "--filter",
+            "pid:0",
+            "--record",
+        ])
+        .arg(&path));
+    let filtered = frames(&output);
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered[0]["processes"].as_array().unwrap().is_empty());
+    let bytes = fs::read(&path).unwrap();
+    let data = std::str::from_utf8(&bytes).unwrap();
+    assert!(!data.contains("\"command\":"));
+    assert!(!data.contains("\"executable\":"));
+    let first: Value = serde_json::from_str(data.lines().next().unwrap()).unwrap();
+    assert!(!first["processes"].as_array().unwrap().is_empty());
+    assert!(first["processes"][0]["cpu_percent"].is_null());
+    assert!(first["processes"][0]["io_bytes"].is_null());
+    assert!(
+        !binary()
+            .args(["--instant", "--record"])
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(bytes, fs::read(&path).unwrap());
+    let replay = run(binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--sort", "pid", "--limit", "2", "--json"]));
+    let data = frames(&replay);
+    assert_eq!(data.len(), 2);
+    assert_eq!(first["timestamp_ms"], data[0]["timestamp_ms"]);
+    assert_eq!(first["processes"][0], data[0]["processes"][0]);
+    let rows = data[1]["processes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["pid"].as_u64() < rows[1]["pid"].as_u64());
+}
+
+#[test]
+fn default_redirected_output_is_text_and_has_no_terminal_control_sequences() {
+    let output = run(binary().args(["-i", "50"]));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("PID") && text.contains("CPU%") && text.contains("PROCESS"));
+    assert!(!text.contains('\x1b'));
+    assert_eq!(text.matches("RustyMon  ").count(), 1);
+}
+
+#[test]
+fn benchmark_has_monotonic_percentiles() {
+    let output = run(binary().args(["--bench", "5", "--no-io", "--json"]));
+    let data = frames(&output);
+    assert_eq!(data.len(), 1);
+    let v = &data[0];
+    assert_eq!(v["scans"], 5);
+    assert_eq!(v["io_enabled"], false);
+    assert!(v["mean_processes"].as_f64().unwrap() >= 1.0);
+    assert!(v["p50_us"].as_f64() <= v["p95_us"].as_f64());
+    assert!(v["p95_us"].as_f64() <= v["p99_us"].as_f64());
+}
+
+#[test]
+fn invalid_parameters_exit_without_writing_data() {
+    for args in [
+        ["-i", "0"],
+        ["--filter", "mem>oops"],
+        ["--bench", "0"],
+        ["--history", "0"],
+    ] {
+        let result = binary().args(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.is_empty());
+    }
+}
+
+#[test]
+fn watch_is_independent_of_output_filter_and_does_not_repeat() {
+    let pid = std::process::id();
+    let result = run(binary().args([
+        "--json",
+        "--events",
+        "--watch",
+        &format!("pid:{pid}"),
+        "--filter",
+        "event:watch",
+        "--count",
+        "3",
+        "--interval",
+        "60",
+    ]));
+    let events = frames(&result);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "watch");
+    assert_eq!(events[0]["process"]["pid"], pid);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn parallel_scans_merge_without_duplicate_or_missing_ids() {
+    let result = run(binary().args([
+        "--workers",
+        "3",
+        "--json",
+        "--count",
+        "3",
+        "--sort",
+        "pid",
+        "--interval",
+        "80",
+    ]));
+    let data = frames(&result);
+    assert_eq!(data.len(), 3);
+    for f in data {
+        let processes = f["processes"].as_array().unwrap();
+        assert!(processes.iter().any(|p| p["pid"] == std::process::id()));
+        assert!(
+            processes
+                .windows(2)
+                .all(|pair| pair[0]["pid"].as_u64() < pair[1]["pid"].as_u64())
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn low_file_limit_constrains_parallel_readers() {
+    let out = run(Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -n 16 && exec "$1" --workers 16 --bench 3 --json"#,
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_rustymon")));
+    let data = frames(&out);
+    assert_eq!(data[0]["workers"], 2);
+    assert!(data[0]["mean_processes"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn demo_replays_thread_history_and_a_disappearance() {
+    let events = frames(&run(binary().args([
+        "--replay",
+        "examples/demo.jsonl",
+        "--events",
+        "--filter",
+        "event:gone",
+        "--json",
+    ])));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["process"]["name"], "git");
+    let snapshots = frames(&run(binary().args([
+        "--replay",
+        "examples/demo.jsonl",
+        "--threads",
+        "4412",
+        "--json",
+    ])));
+    assert_eq!(snapshots.len(), 48);
+    for f in snapshots {
+        assert_eq!(f["platform"], "linux");
+        assert_eq!(f["processes"][0]["pid"], 4412);
+        assert_eq!(f["thread_sample"]["entries"].as_array().unwrap().len(), 12);
+        assert!(f["processes"][0].get("observed_at").is_none());
+    }
+}

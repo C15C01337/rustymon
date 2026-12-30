@@ -1,0 +1,437 @@
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    filter::Watch,
+    model::{Event, EventKind, Frame, Io, MIB, Platform, Process, ThreadGroup, VERSION},
+    platform::{Collector, CpuTime, Sample},
+};
+
+#[derive(Clone, Default)]
+pub struct Request {
+    pub threads: Option<u32>,
+    pub watch: Option<Watch>,
+}
+
+/// Rate calculations use monotonic time. Wall time is strictly a display/recording label.
+pub struct Scanner {
+    collector: Collector,
+    previous: Option<(Instant, Arc<Frame>)>,
+    cpu: CpuTime,
+    cores: Vec<CpuTime>,
+    watch: Option<Watch>,
+}
+
+impl Scanner {
+    #[cfg(target_os = "linux")]
+    pub fn reader_count(&self) -> usize {
+        self.collector.reader_count()
+    }
+
+    pub fn new(io_enabled: bool, workers: usize) -> io::Result<Self> {
+        Ok(Self {
+            collector: Collector::new(io_enabled, workers)?,
+            previous: None,
+            cpu: CpuTime::default(),
+            cores: Vec::new(),
+            watch: None,
+        })
+    }
+
+    pub fn next(&mut self, req: &Request) -> io::Result<Arc<Frame>> {
+        let start = Instant::now();
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let Sample {
+            mut host,
+            cpu,
+            cores,
+            mut processes,
+            mut thread_sample,
+        } = self.collector.sample(req.threads)?;
+        if let Some(group) = &mut thread_sample {
+            group.entries.sort_unstable_by_key(|t| t.tid);
+        }
+        if !processes.is_sorted_by_key(|p| p.pid) {
+            processes.sort_unstable_by_key(|p| p.pid);
+        }
+        processes.dedup_by_key(|p| p.pid);
+        let mut events = Vec::new();
+        let mut interval = Duration::ZERO;
+        host.cores.resize(cores.len(), None);
+        if let Some((then, before)) = &self.previous {
+            interval = start.duration_since(*then);
+            host.cpu_percent = utilization(cpu, self.cpu);
+            if self.cores.len() == cores.len() {
+                for ((pct, &now), &old) in host.cores.iter_mut().zip(&cores).zip(&self.cores) {
+                    *pct = utilization(now, old);
+                }
+            }
+            if let (Some(group), Some(old)) = (&mut thread_sample, &before.thread_sample) {
+                thread_rates(group, old, interval);
+            }
+            events = compare(&mut processes, &before.processes, interval);
+        }
+        if let Some(watch) = &req.watch {
+            let continuing = self.watch.as_ref().is_some_and(|old| watch.same_rule(old));
+            let old = self
+                .previous
+                .as_ref()
+                .filter(|_| continuing)
+                .map(|(_, f)| f.as_ref());
+            watch_events(&mut events, &processes, old, watch);
+        }
+        self.watch = req.watch.clone();
+        self.cpu = cpu;
+        self.cores = cores;
+        let frame = Arc::new(Frame {
+            version: VERSION,
+            platform: Platform::NATIVE,
+            timestamp_ms,
+            interval_ms: interval.as_millis() as u64,
+            scan_us: start.elapsed().as_micros() as u64,
+            host,
+            processes,
+            events,
+            thread_sample,
+        });
+        self.previous = Some((start, Arc::clone(&frame)));
+        Ok(frame)
+    }
+}
+
+fn watch_events(
+    events: &mut Vec<Event>,
+    current: &[Process],
+    previous: Option<&Frame>,
+    watch: &Watch,
+) {
+    for p in current {
+        if watch.matches(p)
+            && !previous
+                .and_then(|f| f.lookup(p.key()))
+                .is_some_and(|old| watch.matches(old))
+        {
+            events.push(Event {
+                kind: EventKind::Watch,
+                process: p.clone(),
+            });
+        }
+    }
+}
+
+fn thread_rates(group: &mut ThreadGroup, previous: &ThreadGroup, interval: Duration) {
+    if group.pid != previous.pid || group.start_id != previous.start_id {
+        return;
+    }
+    for t in &mut group.entries {
+        if let Ok(index) = previous.entries.binary_search_by_key(&t.tid, |old| old.tid) {
+            let old = &previous.entries[index];
+            let secs = elapsed(t.observed_at, old.observed_at, interval);
+            if t.start_id == old.start_id && secs > 0.0 {
+                t.cpu_percent = t
+                    .cpu_time_us
+                    .checked_sub(old.cpu_time_us)
+                    .map(|us| (us as f64 / (secs * 10_000.0)) as f32);
+            }
+        }
+    }
+}
+
+// Windows returns the table in one query. Linux readers timestamp individual
+// tasks to account for changing scan times and scheduling delays.
+fn elapsed(now: Option<Instant>, before: Option<Instant>, interval: Duration) -> f64 {
+    now.zip(before)
+        .map_or(interval, |(a, b)| a.saturating_duration_since(b))
+        .as_secs_f64()
+}
+
+fn utilization(now: CpuTime, old: CpuTime) -> Option<f32> {
+    let elapsed = now.total.checked_sub(old.total)?;
+    let idle = now.idle.checked_sub(old.idle)?;
+    (elapsed > 0).then(|| 100.0 * elapsed.saturating_sub(idle) as f32 / elapsed as f32)
+}
+
+// Merge the two PID-ordered streams in linear time, without allocating a map per scan.
+fn compare(current: &mut [Process], mut previous: &[Process], interval: Duration) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut emit = |kind, p: &Process| {
+        events.push(Event {
+            kind,
+            process: p.clone(),
+        })
+    };
+    for p in current {
+        while let Some(old) = previous.first() {
+            if old.pid > p.pid || old.key() == p.key() {
+                break;
+            }
+            emit(EventKind::Gone, old);
+            previous = &previous[1..];
+        }
+        let Some(old) = previous.first().filter(|old| old.key() == p.key()) else {
+            emit(EventKind::Seen, p);
+            continue;
+        };
+        previous = &previous[1..];
+        p.rss_delta = Some(p.growth(old));
+        let secs = elapsed(p.observed_at, old.observed_at, interval);
+        if secs > 0.0 {
+            p.cpu_percent = p
+                .cpu_time_us
+                .checked_sub(old.cpu_time_us)
+                .map(|us| (us as f64 / (secs * 10_000.0)) as f32);
+            p.io_bytes_per_sec = p.io_bytes.zip(old.io_bytes).and_then(|(now, prev)| {
+                Some(Io {
+                    read: (now.read.checked_sub(prev.read)? as f64 / secs).round() as u64,
+                    write: (now.write.checked_sub(prev.write)? as f64 / secs).round() as u64,
+                })
+            });
+        }
+        if p.name != old.name {
+            emit(EventKind::Renamed, p);
+        }
+        if p.cpu_percent.is_some_and(|v| v >= 80.0) && old.cpu_percent.unwrap_or_default() < 80.0 {
+            emit(EventKind::Cpu, p);
+        }
+        if p.rss_delta.is_some_and(|d| d >= (16 * MIB) as i64) {
+            emit(EventKind::Growth, p);
+        }
+        let heavy_io = |v: Option<Io>| v.is_some_and(|io| io.total() >= 10 * MIB);
+        if heavy_io(p.io_bytes_per_sec) && !heavy_io(old.io_bytes_per_sec) {
+            emit(EventKind::Io, p);
+        }
+    }
+    for p in previous {
+        emit(EventKind::Gone, p);
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watches_only_emit_on_entry_or_new_identity() {
+        let rule: Watch = "mem>=2M".parse().unwrap();
+        let frame = crate::model::fixture(&[(1, 0), (2, 0), (3, 0)]);
+        let mut events = Vec::new();
+        watch_events(&mut events, &frame.processes, None, &rule);
+        assert_eq!(events.len(), 2);
+        events.clear();
+        watch_events(&mut events, &frame.processes, Some(&frame), &rule);
+        assert!(events.is_empty());
+        let mut next = frame.clone();
+        next.processes[2].start_id += 1;
+        next.processes[0].rss_bytes += MIB;
+        watch_events(&mut events, &next.processes, Some(&frame), &rule);
+        assert_eq!(
+            events.iter().map(|e| e.process.pid).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!("event:gone".parse::<Watch>().is_err());
+        assert!("".parse::<Watch>().is_err());
+    }
+
+    fn process(pid: u32, start_id: u64) -> Process {
+        Process {
+            pid,
+            start_id,
+            ..Process::default()
+        }
+    }
+
+    #[test]
+    fn detects_reuse_and_merges_additions_and_exits() {
+        let before = [process(1, 1), process(3, 1), process(4, 1), process(5, 2)];
+        let mut after = [process(2, 1), process(3, 1), process(4, 2)];
+        let events = compare(&mut after, &before, Duration::from_secs(1));
+        use EventKind::*;
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.kind, e.process.pid))
+                .collect::<Vec<_>>(),
+            [(Gone, 1), (Seen, 2), (Gone, 4), (Seen, 4), (Gone, 5)]
+        );
+        assert_eq!(after[1].cpu_percent, Some(0.0));
+        assert_eq!(after[2].cpu_percent, None);
+        assert_eq!(after[2].rss_delta, None);
+    }
+
+    #[test]
+    fn computes_actual_rates_and_suppresses_repeat_alerts() {
+        let mut old = process(1, 2);
+        old.io_bytes = Some(Io { read: 1, write: 2 });
+        let mut new = old.clone();
+        new.cpu_time_us = 750_000;
+        new.rss_bytes = 20 * MIB;
+        new.io_bytes = Some(Io {
+            read: 11,
+            write: 6 * MIB + 2,
+        });
+        let mut after = [new];
+        let alerts = compare(&mut after, &[old], Duration::from_millis(500));
+        assert_eq!(
+            after[0].io_bytes_per_sec,
+            Some(Io {
+                read: 20,
+                write: 12 * MIB
+            })
+        );
+        assert_eq!(after[0].cpu_percent, Some(150.0));
+        assert_eq!(alerts.len(), 3);
+        let mut next = [process(1, 2)];
+        next[0].cpu_time_us = 1_500_000;
+        next[0].io_bytes = Some(Io {
+            read: 11,
+            write: 12 * MIB + 2,
+        });
+        assert!(compare(&mut next, &after, Duration::from_millis(500)).is_empty());
+        assert_eq!(next[0].rss_delta, Some(-20 * MIB as i64));
+    }
+
+    #[test]
+    fn rates_use_each_tasks_read_time_even_when_scans_vary_in_duration() {
+        let start = Instant::now();
+        let mut old = process(1, 1);
+        old.observed_at = Some(start);
+        old.io_bytes = Some(Io::default());
+        let mut current = [old.clone()];
+        current[0].observed_at = Some(start + Duration::from_millis(200));
+        current[0].cpu_time_us = 100_000;
+        current[0].io_bytes = Some(Io {
+            read: 200,
+            write: 100,
+        });
+        let events = compare(&mut current, &[old], Duration::from_millis(100));
+        assert!(events.is_empty());
+        assert_eq!(current[0].cpu_percent, Some(50.0));
+        assert_eq!(
+            current[0].io_bytes_per_sec,
+            Some(Io {
+                read: 1000,
+                write: 500
+            })
+        );
+        assert!(
+            !serde_json::to_string(&current[0])
+                .unwrap()
+                .contains("observed_at")
+        );
+    }
+
+    #[test]
+    fn resets_do_not_produce_spikes() {
+        let old = Process {
+            cpu_time_us: 100,
+            io_bytes: Some(Io { read: 1, write: 1 }),
+            ..process(1, 2)
+        };
+        let mut new = [Process {
+            io_bytes: Some(Io::default()),
+            ..process(1, 2)
+        }];
+        assert!(compare(&mut new, &[old], Duration::from_millis(50)).is_empty());
+        assert!(new[0].cpu_percent.is_none());
+        assert!(new[0].io_bytes_per_sec.is_none());
+        assert_eq!(
+            utilization(
+                CpuTime {
+                    total: 200,
+                    idle: 65
+                },
+                CpuTime {
+                    total: 100,
+                    idle: 40
+                }
+            ),
+            Some(75.0)
+        );
+        assert!(utilization(CpuTime::default(), CpuTime::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+    use crate::model::Thread;
+
+    #[test]
+    fn rates_require_both_thread_and_process_identity() {
+        let old = ThreadGroup {
+            pid: 12,
+            start_id: 8,
+            entries: vec![
+                Thread {
+                    tid: 1,
+                    start_id: 1,
+                    cpu_time_us: 50_000,
+                    ..Thread::default()
+                },
+                Thread {
+                    tid: 2,
+                    start_id: 1,
+                    cpu_time_us: 60_000,
+                    ..Thread::default()
+                },
+            ],
+        };
+        let mut now = old.clone();
+        now.entries[0].cpu_time_us += 250_000;
+        now.entries[1].start_id = 2;
+        thread_rates(&mut now, &old, Duration::from_millis(500));
+        assert_eq!(now.entries[0].cpu_percent, Some(50.0));
+        assert_eq!(now.entries[1].cpu_percent, None);
+        let mut replaced = old.clone();
+        replaced.start_id += 1;
+        thread_rates(&mut replaced, &old, Duration::from_secs(1));
+        assert!(replaced.entries.iter().all(|t| t.cpu_percent.is_none()));
+    }
+
+    #[test]
+    fn live_subprocess_appearance_and_removal_are_observed() {
+        use std::process::{Command, Stdio};
+        let mut scanner = Scanner::new(false, 1).unwrap();
+        scanner.next(&Request::default()).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scanner::thread_tests::wait_for_parent"])
+            .env("RUSTYMON_TEST_WAIT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let running = scanner.next(&Request::default()).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let after = scanner.next(&Request::default()).unwrap();
+        let key = running.by_pid(pid).unwrap().key();
+        assert!(
+            running
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::Seen && e.process.key() == key)
+        );
+        assert!(
+            after
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::Gone && e.process.key() == key)
+        );
+    }
+
+    #[test]
+    fn wait_for_parent() {
+        if std::env::var_os("RUSTYMON_TEST_WAIT").is_some() {
+            let mut text = String::new();
+            std::io::stdin().read_line(&mut text).unwrap();
+        }
+    }
+}
