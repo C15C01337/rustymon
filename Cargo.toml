@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A native process monitor with a live terminal dashboard and rewindable activity history"
+license = "MIT"
+repository = "https://github.com/C15C01337/rustymon"
+readme = "README.md"
 publish = false
 
 [dependencies]
