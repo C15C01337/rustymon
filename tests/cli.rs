@@ -378,3 +378,29 @@ fn invalid_policy_fails_before_recording_and_example_is_valid() {
             .any(|r| r["rule"] == "sustained-worker" && r["consecutive"] == 5)
     );
 }
+
+#[test]
+fn demo_replays_spikes_and_marks_the_added_rule_on_secondary_alerts() {
+    let from_demo = |options: &[&str]| {
+        frames(&run(binary()
+            .args(["--replay", "examples/demo.jsonl", "--json"])
+            .args(options)))
+    };
+    let sp = from_demo(&["--spikes"]);
+    assert!(sp.len() >= 12);
+    assert!(sp.iter().all(|s| s["cpu_percent"].as_f64().unwrap() >= 75.0
+        && s["cpu_percent"].as_f64().unwrap() - s["previous_percent"].as_f64().unwrap() >= 30.0));
+    let alerts = from_demo(&["--events", "-f", "event:alert pid:6120"]);
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[0]["new_rules"], serde_json::json!(["shm-image"]));
+    assert_eq!(alerts[1]["new_rules"], serde_json::json!(["deleted-image"]));
+    assert_eq!(alerts[1]["process"]["assessment"]["score"], 90);
+    let queue = from_demo(&["--suspicious"]);
+    let rows = queue.last().unwrap()["processes"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["name"], "sync-helper");
+    assert!(
+        rows.windows(2)
+            .all(|p| p[0]["assessment"]["score"].as_u64() >= p[1]["assessment"]["score"].as_u64())
+    );
+}

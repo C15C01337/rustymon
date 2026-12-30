@@ -17,7 +17,7 @@ impl Column {
             Self::Field(Sort::Name) => 7,
             Self::Field(Sort::State) => 1,
             Self::Field(Sort::Threads) => 4,
-            Self::Field(Sort::Cpu) => 5,
+            Self::Field(Sort::Cpu | Sort::Risk) => 5,
             Self::Trend => 10,
             Self::Field(_) => 7,
         }
@@ -74,6 +74,9 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
     include(Field(Cpu), 0);
     include(Field(Mem), 0);
     include(Field(State), 6);
+    if app.current().host.detection.is_some() || events {
+        include(Field(Risk), 6);
+    }
     include(Field(Growth), 8);
     if app.current().host.io_enabled && (events || app.view.sort != Io) {
         include(Field(Read), 8);
@@ -86,6 +89,24 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
     }
     include(Field(Ppid), 12);
 
+    // Preserve a useful name width, then spend spare columns on state labels,
+    // CPU history and a little separation between numeric groups.
+    let padding = if space >= 36 { 1 } else { 0 };
+    let spaced = |column| matches!(column, Field(Cpu | Mem | Read | Threads | Age | Risk | Pid));
+    let reserved = padding * selected.iter().filter(|&&col| spaced(col)).count() as u16;
+    space -= reserved;
+    let state_extra = if space >= 21 && selected.contains(&Field(State)) {
+        8
+    } else {
+        0
+    };
+    space -= state_extra;
+    let trend_extra = if selected.contains(&Trend) {
+        space.saturating_sub(13).min(16)
+    } else {
+        0
+    };
+    space -= trend_extra;
     let mut result = Vec::with_capacity(selected.len());
     let mut x = 2;
     for column in [
@@ -95,6 +116,7 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
         Field(Ppid),
         Field(Name),
         Field(State),
+        Field(Risk),
         Field(Cpu),
         Trend,
         Field(Mem),
@@ -106,7 +128,16 @@ fn columns(w: u16, app: &App) -> Vec<Slot> {
         Field(Age),
     ] {
         if selected.contains(&column) {
-            let width = column.width() + if column == Field(Name) { space } else { 0 };
+            let width = column.width()
+                + match column {
+                    Field(Name) => space,
+                    Field(State) => state_extra,
+                    Trend => trend_extra,
+                    _ => 0,
+                };
+            if spaced(column) {
+                x += padding;
+            }
             result.push(Slot { column, x, width });
             x += width + 1;
         }
@@ -120,7 +151,11 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
     s.strip(0, header.y, w, HEADER);
     for &Slot { column, x, width } in &slots {
         let active = app.tab != Tab::Activity && column == Column::Field(app.view.sort);
-        let mut label = CompactString::new(column.label());
+        let mut label = CompactString::new(if column == Column::Field(Sort::State) && width > 1 {
+            "STATE"
+        } else {
+            column.label()
+        });
         if let Column::Field(sort) = column
             && app.tab != Tab::Activity
         {
@@ -175,6 +210,9 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
                 bold(GREEN),
             );
         }
+        if !selected && index % 2 == 1 {
+            s.strip(0, y, w, STRIPE);
+        }
         let (p, row, event) = if app.tab == Tab::Activity {
             let entry = &app.log[app.events[index]];
             let p = &entry.event.process;
@@ -192,6 +230,8 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
         };
         if app.tab != Tab::Activity && app.watch.as_ref().is_some_and(|w| w.matches(p)) {
             s.put(1, y, 1, "*", bold(AMBER));
+        } else if p.risk() > 0 {
+            s.cell(1, y, "!", bold(risk_color(p.risk())));
         }
         for &Slot { column, x, width } in &slots {
             let (text, style) = match column {
@@ -248,12 +288,22 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
                         y,
                         size.saturating_sub(u16::from(clipped)),
                         &p.name,
-                        if selected { bold(FG) } else { fg(FG) },
+                        if p.risk() > 0 {
+                            bold(risk_color(p.risk()))
+                        } else if selected {
+                            bold(FG)
+                        } else {
+                            fg(FG)
+                        },
                     );
                     if clipped {
                         s.put(x + width - 1, y, 1, "…", fg(DIM));
                     }
                     continue;
+                }
+                Column::Field(Sort::State) if width > 1 => {
+                    let (_, style) = metric(p, row.growth, Sort::State);
+                    (p.state.label().into(), style)
                 }
                 Column::Field(sort) => metric(p, row.growth, sort),
             };
@@ -264,15 +314,19 @@ pub(super) fn draw(s: &mut Screen, app: &App, header: Rect, hit: &mut HitMap) {
             }
         }
     }
+    scrollbar(s, app, w, hit.body);
+}
+
+pub(super) fn scrollbar(s: &mut Screen, app: &App, w: u16, body: Rect) {
     if app.len() > app.visible {
-        let height = hit.body.height as usize;
+        let height = body.height as usize;
         let thumb = (height * height / app.len()).max(1);
         let top = app.offset * (height.saturating_sub(thumb)) / (app.len() - app.visible);
         for i in 0..height {
             let active = (top..top + thumb).contains(&i);
             s.put(
                 w - 1,
-                hit.body.y + i as u16,
+                body.y + i as u16,
                 1,
                 if active { "┃" } else { "│" },
                 fg(if active { GREEN } else { MUTE }),
@@ -298,10 +352,7 @@ fn metric(p: &Process, growth: Option<i64>, sort: Sort) -> (CompactString, Style
         Cpu => (percent(p.cpu_percent), fg(heat(p.cpu_percent))),
         Risk => match p.risk() {
             0 => ("·".into(), fg(MUTE)),
-            n => (
-                format_compact!("{n}"),
-                fg(if n >= 70 { CORAL } else { AMBER }),
-            ),
+            n => (format_compact!("{n}"), bold(risk_color(n))),
         },
         Mem => (
             bytes(p.rss_bytes),

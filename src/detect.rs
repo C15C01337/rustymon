@@ -159,7 +159,7 @@ impl Detector {
                 findings: Vec::with_capacity(hits.count_ones() as usize),
             };
             let before = previous.and_then(|f| f.lookup(key));
-            let mut new_match = false;
+            let mut new_rules = Vec::new();
             while hits != 0 {
                 let index = hits.trailing_zeros() as usize;
                 hits &= hits - 1;
@@ -167,7 +167,7 @@ impl Detector {
                 assessment.score = (assessment.score + finding.score).min(100);
                 if !before.is_some_and(|old| old.findings().iter().any(|f| f.rule == finding.rule))
                 {
-                    new_match = true;
+                    new_rules.push(finding.rule.clone());
                 }
                 assessment.findings.push(finding.clone());
             }
@@ -176,9 +176,10 @@ impl Detector {
                 .sort_unstable_by_key(|f| std::cmp::Reverse(f.score));
             let p = &mut frame.processes[i];
             p.assessment = Some(Box::new(assessment));
-            if new_match {
+            if !new_rules.is_empty() {
                 frame.events.push(Event {
                     kind: EventKind::Alert,
+                    new_rules,
                     process: p.clone(),
                 });
             }

@@ -142,6 +142,25 @@ def check_recording(path):
         tui.send(b"q")
 
 
+def check_review_and_spikes():
+    demo = Path(__file__).resolve().parents[1] / "examples" / "demo.jsonl"
+    with session("--replay", demo, "--cores", "-i", "50") as tui:
+        tui.expect(b"RECENT SPIKES")
+        tui.expect(b"END")
+        tui.send(b",")
+        tui.expect(b"step spikes")
+        tui.send(b"v")
+        tui.expect(b"PROCESS")
+        tui.send(b"4")
+        tui.expect(b"RECENT ALERTS")
+        tui.expect(b"shm-image")
+        tui.send(b"A")
+        tui.expect(b"ALERT")
+        tui.send(b"v")
+        tui.expect(b"back")
+        tui.send(b"q")
+
+
 def check_disconnect():
     # No controlling tty means the kernel need not send SIGHUP. A paused UI
     # must still detect that its input vanished, even with no pending redraw.
@@ -176,5 +195,6 @@ if __name__ == "__main__":
         monitor.send(b"\x03")
     with session("--no-mouse") as monitor:
         monitor.process.terminate()
+    check_review_and_spikes()
     check_disconnect()
-    print("PTY passed (branch, watch, threads, step, resize, replay, q, Ctrl+C, SIGTERM, disconnect)")
+    print("PTY passed (branch, watch, threads, step, resize, replay, cores, spikes, review, alerts, q, Ctrl+C, SIGTERM, disconnect)")

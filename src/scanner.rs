@@ -191,10 +191,7 @@ fn watch_events(
                 .and_then(|f| f.lookup(p.key()))
                 .is_some_and(|old| watch.matches(old))
         {
-            events.push(Event {
-                kind: EventKind::Watch,
-                process: p.clone(),
-            });
+            events.push(Event::new(EventKind::Watch, p.clone()));
         }
     }
 }
@@ -234,12 +231,7 @@ fn utilization(now: CpuTime, old: CpuTime) -> Option<f32> {
 // Merge the two PID-ordered streams in linear time, without allocating a map per scan.
 fn compare(current: &mut [Process], mut previous: &[Process], interval: Duration) -> Vec<Event> {
     let mut events = Vec::new();
-    let mut emit = |kind, p: &Process| {
-        events.push(Event {
-            kind,
-            process: p.clone(),
-        })
-    };
+    let mut emit = |kind, p: &Process| events.push(Event::new(kind, p.clone()));
     for p in current {
         while let Some(old) = previous.first() {
             if old.pid > p.pid || old.key() == p.key() {

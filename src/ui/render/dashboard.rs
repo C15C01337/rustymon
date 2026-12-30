@@ -1,46 +1,442 @@
 use super::*;
+use crate::model::State;
 
 pub(super) fn draw(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) -> u16 {
     let (w, h) = (area.width, area.height);
     title(s, app, w, hit);
+    if app.tab == Tab::Cores {
+        return cores::overview(s, app, area, hit);
+    }
     let mut y = 1;
-    if h >= 12 && w >= 72 {
-        meters(s, app, w);
-        y += 2;
-    } else if h >= 9 {
-        let host = &app.current().host;
-        s.put(
-            1,
-            y,
-            w - 2,
-            format_compact!(
-                "CPU {}%   RAM {} / {}   {} processes",
-                percent(host.cpu_percent),
-                bytes(host.memory_used),
-                bytes(host.memory_total),
-                app.current().processes.len()
-            ),
-            fg(FG),
-        );
+    if app.tab == Tab::Review {
+        y += review::summary(s, app, area);
+    } else {
+        if h >= 22 && w >= 94 && !(app.inspect && w < 122 && h < 27) {
+            panels(s, app, w, hit);
+            y += 6;
+        } else if h >= 12 && w >= 72 {
+            compact(s, app, w);
+            y += 2;
+        } else if h >= 9 {
+            let host = &app.current().host;
+            s.put(
+                1,
+                y,
+                w - 2,
+                format_compact!(
+                    "CPU {}%   RAM {} / {}   {} processes",
+                    percent(host.cpu_percent),
+                    bytes(host.memory_used),
+                    bytes(host.memory_total),
+                    app.current().processes.len()
+                ),
+                fg(FG),
+            );
+            y += 1;
+        }
+        if app.show_cores && h >= 13 && !app.current().host.cores.is_empty() {
+            let height = if app.inspect && w < 122 {
+                2
+            } else {
+                (h / 6).clamp(1, 6)
+            };
+            y += core_grid(s, app, Rect::new(0, y, w, height), h >= 18 && w >= 56, hit);
+        }
+    }
+    if h >= 9 || app.tab != Tab::Review {
+        status(s, app, w, y);
         y += 1;
     }
-    if app.show_cores && h >= 12 {
-        let space = (h - y - 6).min(h / 3);
-        y += cores(s, app, w, y, space);
-    }
-    status(s, app, w, y);
-    if app.tab != Tab::Activity
+    if app.tab.process_list()
         && w >= 56
         && h >= 12
         && !app.rows.is_empty()
         && (app.view.root.is_some() || !app.view.filter.is_empty())
     {
-        y += 1;
         totals(s, app, w, y);
+        y += 1;
     }
-    y + 1
+    y
 }
 
+fn title(s: &mut Screen, app: &App, w: u16, hit: &mut HitMap) {
+    let frame = app.current();
+    s.strip(0, 0, w, PANEL);
+    let logo = if w >= 88 {
+        " ▂▅▇  RUSTYMON "
+    } else if w >= 56 {
+        " RUSTYMON "
+    } else {
+        " RM "
+    };
+    let mut x = s.put(0, 0, w, logo, bold(BASE).bg(GREEN)) + 1;
+    let tabs = if w >= 88 {
+        [
+            " 1 Processes ",
+            " 2 Tree ",
+            " 3 Activity ",
+            " 4 Review ",
+            " 5 Cores ",
+        ]
+    } else if w >= 66 {
+        [" 1 List ", " 2 Tree ", " 3 Log ", " 4 Review ", " 5 Cores "]
+    } else if w >= 46 {
+        [" List ", " Tree ", " Log ", " Risk ", " CPU "]
+    } else {
+        [" 1 ", " 2 ", " 3 ", " 4 ", " 5 "]
+    };
+    let flagged = frame.host.detection.as_ref().is_some_and(|d| d.flagged > 0);
+    for (tab, label) in Tab::ALL.into_iter().zip(tabs) {
+        let style = if tab == app.tab {
+            bold(GREEN).bg(FOCUS)
+        } else if tab == Tab::Review && flagged {
+            fg(AMBER)
+        } else {
+            fg(DIM)
+        };
+        let end = s.put(x, 0, w, label, style);
+        hit.tabs.push((Rect::new(x, 0, end - x, 1), tab));
+        x = end;
+    }
+    let (mode, color) = if app.eof && app.at_latest() {
+        ("END", AMBER)
+    } else if app.paused {
+        ("PAUSED", AMBER)
+    } else if app.replay {
+        ("REPLAY", VIOLET)
+    } else if app.recording {
+        ("REC", CORAL)
+    } else {
+        ("LIVE", GREEN)
+    };
+    let mut right = w - 1;
+    if right.saturating_sub(x) >= 34 {
+        right -= 12;
+        s.put(
+            right,
+            0,
+            12,
+            format_compact!("{} UTC", utc(frame.timestamp_ms)),
+            fg(DIM),
+        );
+        right -= 3;
+    }
+    if right.saturating_sub(x) >= 18 {
+        let interval = format_compact!("{} ms", app.interval_ms);
+        right -= interval.len() as u16;
+        s.put(right, 0, 8, &interval, fg(FG));
+        right -= 3;
+    }
+    let gap = right.saturating_sub(x);
+    if gap >= 9 {
+        s.right(x, 0, gap, format_compact!("● {mode}"), bold(color));
+    } else {
+        s.right(x, 0, gap, mode, bold(color));
+    }
+}
+
+fn speed(value: Option<u64>, enabled: bool) -> CompactString {
+    match value {
+        Some(n) => format_compact!("{}/s", bytes(n)),
+        None if enabled => "—".into(),
+        None => "off".into(),
+    }
+}
+
+fn panels(s: &mut Screen, app: &App, width: u16, hit: &mut HitMap) {
+    let frame = app.current();
+    let h = &frame.host;
+    let saved = &app.history[app.position];
+    let w = u32::from(width);
+    let (a, b, c) = (
+        (w * 29 / 100) as u16,
+        (w * 54 / 100) as u16,
+        (w * 79 / 100) as u16,
+    );
+    let cpu = s.card(Rect::new(0, 1, a, 6), "CPU", GREEN);
+    let mem = s.card(Rect::new(a, 1, b - a, 6), "MEMORY", BLUE);
+    let io = s.card(Rect::new(b, 1, c - b, 6), "PROCESS I/O", VIOLET);
+    let info = s.card(Rect::new(c, 1, width - c, 6), "TASKS", FG);
+
+    s.put(
+        cpu.x,
+        2,
+        8,
+        format_compact!("{}%", percent(h.cpu_percent)),
+        bold(heat(h.cpu_percent)),
+    );
+    s.right(
+        cpu.x + 8,
+        2,
+        cpu.width - 8,
+        format_compact!("{} logical", h.cores.len()),
+        fg(DIM),
+    );
+    charts::load_chart(s, app, Rect::new(cpu.x, 3, cpu.width, 3), None, hit);
+
+    let used = 100.0 * h.memory_used as f64 / h.memory_total.max(1) as f64;
+    s.put(
+        mem.x,
+        2,
+        mem.width - 6,
+        format_compact!("{} / {}", bytes(h.memory_used), bytes(h.memory_total)),
+        bold(FG),
+    );
+    s.right(
+        mem.x,
+        2,
+        mem.width,
+        format_compact!("{used:.1}%"),
+        bold(BLUE),
+    );
+    charts::meter(s, mem.x, 3, mem.width, used, BLUE);
+    s.put(mem.x, 4, mem.width - 7, "Available", fg(DIM));
+    s.right(
+        mem.x,
+        4,
+        mem.width,
+        bytes(h.memory_total.saturating_sub(h.memory_used)),
+        fg(FG),
+    );
+    s.put(mem.x, 5, mem.width - 8, "Uptime", fg(DIM));
+    s.right(mem.x, 5, mem.width, age(h.uptime_secs), fg(FG));
+
+    for (write, y, label, paint) in [
+        (
+            false,
+            2,
+            if saved.partial { "READ~" } else { "READ" },
+            VIOLET,
+        ),
+        (
+            true,
+            4,
+            if saved.partial { "WRITE~" } else { "WRITE" },
+            AMBER,
+        ),
+    ] {
+        let get = |v: crate::model::Io| if write { v.write } else { v.read };
+        let value = speed(saved.io.map(get), h.io_enabled);
+        s.put(io.x, y, 6, label, fg(paint));
+        s.right(io.x, y, io.width, value, bold(FG));
+        let first = (app.position + 1).saturating_sub(io.width as usize);
+        let chart = sparkline(
+            app.history
+                .range(first..=app.position)
+                .map(|f| f.io.map(|v| get(v) as f64)),
+            1.0,
+        );
+        s.fill(io.x, y + 1, io.width, "·", fg(BORDER));
+        s.right(io.x, y + 1, io.width, chart, fg(paint));
+    }
+
+    let mut threads = 0_u64;
+    let mut running = 0;
+    for p in &frame.processes {
+        threads += u64::from(p.threads);
+        running += usize::from(p.state == State::Running);
+    }
+    let (flagged, color) = match &h.detection {
+        Some(d) if d.flagged > 0 => (format_compact!("{}", d.flagged), AMBER),
+        Some(_) => ("0".into(), GREEN),
+        None => ("—".into(), DIM),
+    };
+    for (y, label, value, style) in [
+        (
+            2,
+            "Processes",
+            format_compact!("{}", frame.processes.len()),
+            bold(FG),
+        ),
+        (3, "Threads", format_compact!("{threads}"), fg(FG)),
+        (4, "Running", format_compact!("{running}"), fg(GREEN)),
+        (5, "For review", flagged, bold(color)),
+    ] {
+        s.put(
+            info.x,
+            y,
+            info.width.saturating_sub(4),
+            label,
+            if y == 5 { fg(color) } else { fg(DIM) },
+        );
+        s.right(info.x, y, info.width, value, style);
+    }
+    hit.tabs
+        .push((Rect::new(info.x, 5, info.width, 1), Tab::Review));
+}
+
+fn compact(s: &mut Screen, app: &App, w: u16) {
+    let frame = app.current();
+    let h = &frame.host;
+    let saved = &app.history[app.position];
+    let cell = w / 4;
+    s.strip(0, 1, w, PANEL);
+    s.strip(0, 2, w, PANEL);
+    let used = 100.0 * h.memory_used as f64 / h.memory_total.max(1) as f64;
+    let flagged = h
+        .detection
+        .as_ref()
+        .map(|v| format_compact!("{}", v.flagged))
+        .unwrap_or_else(|| "—".into());
+    for (col, row, label, val, color) in [
+        (
+            0,
+            1,
+            "CPU",
+            format_compact!("{}%", percent(h.cpu_percent)),
+            GREEN,
+        ),
+        (1, 1, "RAM", format_compact!("{used:.1}%"), BLUE),
+        (
+            2,
+            1,
+            if saved.partial { "READ~" } else { "READ" },
+            speed(saved.io.map(|v| v.read), h.io_enabled),
+            VIOLET,
+        ),
+        (
+            2,
+            2,
+            if saved.partial { "WRITE~" } else { "WRITE" },
+            speed(saved.io.map(|v| v.write), h.io_enabled),
+            AMBER,
+        ),
+        (
+            3,
+            1,
+            "TASKS",
+            format_compact!("{}", frame.processes.len()),
+            FG,
+        ),
+        (3, 2, "REVIEW", flagged, AMBER),
+    ] {
+        let x = cell * col + 1;
+        s.put(x, row, 6, label, bold(color));
+        s.right(x, row, cell - 2, val, fg(FG));
+    }
+    charts::meter(
+        s,
+        1,
+        2,
+        cell - 2,
+        f64::from(h.cpu_percent.unwrap_or_default()),
+        GREEN,
+    );
+    charts::meter(s, cell + 1, 2, cell - 2, used, BLUE);
+    for x in [cell, 2 * cell, 3 * cell] {
+        for y in 1..=2 {
+            s.cell(x, y, "│", fg(BORDER));
+        }
+    }
+}
+
+fn core_grid(s: &mut Screen, app: &App, area: Rect, label: bool, hit: &mut HitMap) -> u16 {
+    let host = &app.current().host;
+    let w = area.width;
+    let n = host.cores.len();
+    let mut y = area.y;
+    if label {
+        s.put(1, y, 15, "LOGICAL CPUs", bold(DIM));
+        let latest = app.history.range(..=app.position).rev().find_map(|f| {
+            f.host()
+                .spikes
+                .iter()
+                .max_by(|a, b| a.rise().total_cmp(&b.rise()))
+                .map(|v| (f.timestamp(), *v))
+        });
+        let limit = w.saturating_sub(if w >= 82 { 40 } else { 17 });
+        if let Some((time, spike)) = latest {
+            let msg = if w >= 83 {
+                format_compact!(
+                    "▲ SPIKE   CPU {}   {:.0} → {:.0}%   +{:.0} pp   {}",
+                    spike.core,
+                    spike.previous_percent,
+                    spike.cpu_percent,
+                    spike.rise(),
+                    utc(time)
+                )
+            } else {
+                format_compact!("▲ SPIKE   CPU {}   +{:.0} pp", spike.core, spike.rise())
+            };
+            let end = s.put(
+                16,
+                y,
+                limit,
+                msg,
+                fg(if time == app.current().timestamp_ms {
+                    CORAL
+                } else {
+                    AMBER
+                }),
+            );
+            if let Some(i) = app
+                .history
+                .range(..=app.position)
+                .rposition(|f| f.timestamp() == time)
+            {
+                hit.spikes
+                    .push((Rect::new(16, y, end - 16, 1), i, spike.core));
+            }
+        } else {
+            let peak = host.cores.iter().flatten().copied().reduce(f32::max);
+            let msg = peak.map_or_else(
+                || "Sampling…".into(),
+                |v| format_compact!("Busiest {v:.1}%   ·   No recent spikes"),
+            );
+            s.put(16, y, limit, msg, fg(DIM));
+        }
+        if w >= 82 {
+            s.right(w - 22, y, 21, "5 Details   h Hide", fg(DIM));
+            hit.tabs.push((Rect::new(w - 22, y, 13, 1), Tab::Cores));
+        }
+        y += 1;
+    }
+    let max_cols = (w / 25).max(1) as usize;
+    let rows = n.div_ceil(max_cols).min(area.height as usize);
+    let columns = n.div_ceil(rows).min(max_cols);
+    let cap = rows * columns;
+    for (i, &value) in host.cores.iter().take(cap).enumerate() {
+        let row = y + (i / columns) as u16;
+        let col = i % columns;
+        let x = (col * w as usize / columns) as u16;
+        let end = ((col + 1) * w as usize / columns) as u16;
+        let cell = end - x;
+        if i + 1 == cap && n > cap {
+            s.put(
+                x + 1,
+                row,
+                cell - 2,
+                format_compact!("+{} more  ·  5 Cores", n - i),
+                fg(BLUE),
+            );
+            hit.tabs.push((Rect::new(x, row, cell, 1), Tab::Cores));
+            break;
+        }
+        let id = host.core_id(i);
+        let spike = host.spikes.iter().any(|v| v.core == id);
+        if col != 0 {
+            s.cell(x, row, "│", fg(BORDER));
+        }
+        s.put(
+            x + 1,
+            row,
+            4,
+            format_compact!("{id:02}"),
+            if spike { bold(CORAL) } else { fg(DIM) },
+        );
+        let inset = if id >= 100 { 6 } else { 4 };
+        charts::core_strip(s, app, id, x + inset, row, cell - inset - 8);
+        s.right(
+            end - 7,
+            row,
+            6,
+            format_compact!("{}%", percent(value)),
+            bold(heat(value)),
+        );
+        hit.cpus.push((Rect::new(x, row, cell, 1), id));
+    }
+    (y - area.y) + rows as u16
+}
 fn totals(s: &mut Screen, app: &App, w: u16, y: u16) {
     let mut rss = 0_u64;
     let mut threads = 0_u64;
@@ -71,232 +467,6 @@ fn totals(s: &mut Screen, app: &App, w: u16, y: u16) {
         ),
         fg(FG),
     );
-}
-
-fn title(s: &mut Screen, app: &App, w: u16, hit: &mut HitMap) {
-    let frame = app.current();
-    s.strip(0, 0, w, PANEL);
-    let mut x = s.put(
-        0,
-        0,
-        w,
-        if w >= 52 { " RUSTYMON " } else { " RM " },
-        bold(BASE).bg(GREEN),
-    ) + 1;
-    let tabs = if w >= 65 {
-        [" 1 Processes ", " 2 Tree ", " 3 Activity "]
-    } else if w >= 46 {
-        [" List ", " Tree ", " Events "]
-    } else {
-        [" 1 ", " 2 ", " 3 "]
-    };
-    for (tab, label) in [Tab::Processes, Tab::Tree, Tab::Activity]
-        .into_iter()
-        .zip(tabs)
-    {
-        let style = if tab == app.tab {
-            bold(GREEN).bg(FOCUS)
-        } else {
-            fg(DIM)
-        };
-        let end = s.put(x, 0, w, label, style);
-        hit.tabs.push((Rect::new(x, 0, end - x, 1), tab));
-        x = end;
-    }
-
-    let (mode, color) = if app.eof && app.at_latest() {
-        ("END", AMBER)
-    } else if app.paused {
-        ("PAUSED", AMBER)
-    } else if app.replay {
-        ("REPLAY", VIOLET)
-    } else if app.recording {
-        ("● REC", CORAL)
-    } else {
-        ("● LIVE", GREEN)
-    };
-    let mut right = w - 1;
-    if right.saturating_sub(x) >= 34 {
-        right -= 12;
-        s.put(
-            right,
-            0,
-            12,
-            format_compact!("{} UTC", utc(frame.timestamp_ms)),
-            fg(DIM),
-        );
-        right -= 2;
-    }
-    if right.saturating_sub(x) >= 17 {
-        let interval = format_compact!("{}ms", app.interval_ms);
-        right -= interval.len() as u16;
-        s.put(right, 0, 8, &interval, fg(FG));
-        right -= 2;
-    }
-    s.right(x, 0, right.saturating_sub(x), mode, bold(color));
-}
-
-fn meters(s: &mut Screen, app: &App, w: u16) {
-    let frame = app.current();
-    let host = &frame.host;
-    let threads: u64 = frame.processes.iter().map(|p| u64::from(p.threads)).sum();
-    let mut io = None::<crate::model::Io>;
-    let mut partial = false;
-    for p in &frame.processes {
-        let Some(v) = p.io_bytes_per_sec else {
-            partial |= p.io_bytes.is_none();
-            continue;
-        };
-        let total = io.get_or_insert_default();
-        total.read = total.read.saturating_add(v.read);
-        total.write = total.write.saturating_add(v.write);
-    }
-    let width = u32::from(w);
-    let a = (width * 27 / 100) as u16;
-    let b = (width * 56 / 100) as u16;
-    let c = (width * 79 / 100) as u16;
-    for x in [a, b, c] {
-        for y in 1..=2 {
-            s.put(x, y, 1, "│", fg(MUTE));
-        }
-    }
-    let color = heat(host.cpu_percent);
-    s.put(1, 1, 4, "CPU", bold(GREEN));
-    s.right(
-        5,
-        1,
-        a - 6,
-        if a >= 23 {
-            format_compact!("{}%  {} cores", percent(host.cpu_percent), host.cores.len())
-        } else {
-            format_compact!("{}%  ×{}", percent(host.cpu_percent), host.cores.len())
-        },
-        bold(color),
-    );
-    let size = (a - 2).min(96);
-    let start = (app.position + 1).saturating_sub(size as usize);
-    let cpu_trend = sparkline(
-        app.history
-            .range(start..=app.position)
-            .map(|f| f.host().cpu_percent.map(f64::from)),
-        100.0,
-    );
-    s.put(1, 2, size, "·".repeat(size as usize), fg(MUTE));
-    s.right(1, 2, size, cpu_trend, fg(GREEN));
-
-    s.put(a + 2, 1, 3, "RAM", bold(BLUE));
-    s.right(
-        a + 6,
-        1,
-        b - a - 7,
-        format_compact!("{} / {}", bytes(host.memory_used), bytes(host.memory_total)),
-        bold(FG),
-    );
-    let pct = 100.0 * host.memory_used as f64 / host.memory_total.max(1) as f64;
-    meter(s, a + 2, 2, b - a - 10, pct, BLUE);
-    s.right(b - 7, 2, 6, format_compact!("{pct:.1}%"), fg(BLUE));
-
-    let speed = |v: Option<u64>| {
-        v.map(|n| format_compact!("{}/s", bytes(n)))
-            .unwrap_or_else(|| {
-                if host.io_enabled {
-                    "—".into()
-                } else {
-                    "off".into()
-                }
-            })
-    };
-    let read = speed(io.map(|v| v.read));
-    let write = speed(io.map(|v| v.write));
-    let partial = partial && host.io_enabled;
-    s.put(
-        b + 2,
-        1,
-        6,
-        if partial { "READ~" } else { "READ" },
-        bold(VIOLET),
-    );
-    s.put(
-        b + 2,
-        2,
-        6,
-        if partial { "WRITE~" } else { "WRITE" },
-        bold(AMBER),
-    );
-    s.right(b + 8, 1, c - b - 9, read, fg(FG));
-    s.right(b + 8, 2, c - b - 9, write, fg(FG));
-    s.put(c + 2, 1, 5, "TASKS", bold(FG));
-    s.put(
-        c + 2,
-        2,
-        7,
-        if w >= 86 { "THREADS" } else { "THR" },
-        fg(DIM),
-    );
-    s.right(
-        c + 7,
-        1,
-        w - c - 8,
-        frame.processes.len().to_string(),
-        bold(FG),
-    );
-    s.right(c + 7, 2, w - c - 8, threads.to_string(), fg(FG));
-}
-
-fn meter(s: &mut Screen, x: u16, y: u16, w: u16, pct: f64, color: Color) {
-    let full = ((pct.clamp(0.0, 100.0) / 100.0) * f64::from(w)).round() as u16;
-    s.put(x, y, w, "─".repeat(w as usize), fg(MUTE));
-    s.put(x, y, w, "━".repeat(full as usize), bold(color));
-}
-
-fn cores(s: &mut Screen, app: &App, w: u16, y: u16, height: u16) -> u16 {
-    let cpus = &app.current().host.cores;
-    let max_columns = (w / 18).max(1);
-    let count = cpus
-        .len()
-        .div_ceil(max_columns as usize)
-        .min(height as usize) as u16;
-    if count == 0 {
-        return 0;
-    }
-    let columns = cpus
-        .len()
-        .div_ceil(count as usize)
-        .min(max_columns as usize) as u16;
-    let cell = w / columns;
-    let limit = usize::from(count * columns);
-    for (i, cpu) in cpus.iter().take(limit).enumerate() {
-        let row = y + i as u16 / columns;
-        let x = i as u16 % columns * cell;
-        s.strip(x, row, cell, PANEL);
-        if i + 1 == limit && cpus.len() > limit {
-            s.put(
-                x + 1,
-                row,
-                cell - 2,
-                format_compact!("+{} CPUs", cpus.len() - i),
-                fg(DIM),
-            );
-            break;
-        }
-        s.put(x + 1, row, 4, format_compact!("#{i}"), fg(DIM));
-        meter(
-            s,
-            x + 5,
-            row,
-            cell - 13,
-            f64::from(cpu.unwrap_or(0.0)),
-            heat(*cpu),
-        );
-        s.right(
-            x + cell - 7,
-            row,
-            6,
-            format_compact!("{}%", percent(*cpu)),
-            fg(heat(*cpu)),
-        );
-    }
-    count
 }
 
 fn status(s: &mut Screen, app: &App, w: u16, y: u16) {
@@ -344,11 +514,7 @@ fn status(s: &mut Screen, app: &App, w: u16, y: u16) {
         right = format_compact!("{} skipped  {right}", frame.host.skipped);
     }
     if w >= 84 && !app.paused {
-        right = format_compact!(
-            "{}  up {}  {right}",
-            frame.platform.label(),
-            age(frame.host.uptime_secs)
-        );
+        right = format_compact!("{}   {right}", frame.platform.label());
     }
     if app.paused || app.replay {
         right = format_compact!(

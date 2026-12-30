@@ -21,15 +21,26 @@ pub enum Tab {
     Processes,
     Tree,
     Activity,
+    Review,
+    Cores,
 }
 
 impl Tab {
+    pub const ALL: [Self; 5] = [
+        Self::Processes,
+        Self::Tree,
+        Self::Activity,
+        Self::Review,
+        Self::Cores,
+    ];
+
     pub fn next(self, backwards: bool) -> Self {
-        match (self, backwards) {
-            (Self::Processes, false) | (Self::Activity, true) => Self::Tree,
-            (Self::Tree, false) | (Self::Processes, true) => Self::Activity,
-            _ => Self::Processes,
-        }
+        let step = if backwards { Self::ALL.len() - 1 } else { 1 };
+        Self::ALL[(self as usize + step) % Self::ALL.len()]
+    }
+
+    pub fn process_list(self) -> bool {
+        matches!(self, Self::Processes | Self::Tree | Self::Review)
     }
 }
 
@@ -79,6 +90,8 @@ pub struct App {
     pub help: bool,
     pub help_scroll: usize,
     pub show_cores: bool,
+    core_focus: Option<u32>,
+    before_review: Option<(Sort, bool)>,
     pub inspect: bool,
     pub thread_view: bool,
     pub detail_scroll: usize,
@@ -93,10 +106,14 @@ impl App {
     pub fn new(args: &Args, view: View, first: Arc<Frame>) -> Self {
         let mut app = Self {
             view,
-            tab: if args.events {
+            tab: if args.cores {
+                Tab::Cores
+            } else if args.events {
                 Tab::Activity
             } else if args.tree {
                 Tab::Tree
+            } else if args.suspicious {
+                Tab::Review
             } else {
                 Tab::Processes
             },
@@ -124,7 +141,9 @@ impl App {
             eof: false,
             help: false,
             help_scroll: 0,
-            show_cores: false,
+            show_cores: true,
+            core_focus: None,
+            before_review: args.suspicious.then_some((Sort::Cpu, false)),
             inspect: false,
             thread_view: false,
             detail_scroll: 0,
@@ -227,7 +246,24 @@ impl App {
     pub fn rebuild(&mut self) {
         self.rows.clear();
         self.events.clear();
-        if self.tab == Tab::Activity {
+        if self.tab == Tab::Cores {
+            let host = &self.current().host;
+            self.selected = self
+                .core_focus
+                .and_then(|id| host.core_index(id))
+                .or_else(|| {
+                    host.cores
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| Some((i, (*v)?)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or(0);
+            if self.core_focus.is_none() && self.current().host.cores.iter().any(Option::is_some) {
+                self.core_focus = self.core_id();
+            }
+        } else if self.tab == Tab::Activity {
             let serial = self.serial - (self.history.len() - self.position - 1) as u64;
             self.events.extend(
                 self.log
@@ -237,6 +273,7 @@ impl App {
                     .filter_map(|(index, entry)| {
                         let p = &entry.event.process;
                         (entry.sequence <= serial
+                            && (!self.view.suspicious || p.risk() > 0)
                             && self
                                 .view
                                 .filter
@@ -267,10 +304,127 @@ impl App {
     }
 
     pub fn len(&self) -> usize {
-        if self.tab == Tab::Activity {
-            self.events.len()
+        match self.tab {
+            Tab::Activity => self.events.len(),
+            Tab::Cores => self.current().host.cores.len(),
+            _ => self.rows.len(),
+        }
+    }
+
+    pub fn core_id(&self) -> Option<u32> {
+        let host = &self.current().host;
+        (self.tab == Tab::Cores && self.selected < host.cores.len())
+            .then(|| host.core_id(self.selected))
+    }
+
+    pub fn focus_core(&mut self, id: u32) {
+        self.core_focus = Some(id);
+        self.switch(Tab::Cores);
+    }
+
+    pub fn open_process(&mut self, key: Key) {
+        self.paused = true;
+        self.step = false;
+        self.view.root = None;
+        self.query.clear();
+        self.view.filter = Filter::default();
+        self.switch(Tab::Processes);
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| self.current().processes[r.index].key() == key)
+        {
+            self.select(i);
+            self.toggle_inspector();
+        }
+    }
+
+    pub fn jump_to(&mut self, position: usize) {
+        if position >= self.history.len() {
+            return;
+        }
+        self.paused = true;
+        self.step = false;
+        self.move_to(position);
+        self.rebuild();
+    }
+
+    pub fn jump_peak(&mut self) {
+        let Some(id) = self.core_id() else {
+            return;
+        };
+        let peak = self
+            .history
+            .iter()
+            .take(self.position + 1)
+            .enumerate()
+            .filter_map(|(i, f)| Some((i, f.host().load(id)?)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((index, pct)) = peak {
+            self.jump_to(index);
+            self.notice = Some(format!(
+                "CPU {id} peak  {pct:.1}%  ·  v shows processes at this sample"
+            ));
         } else {
-            self.rows.len()
+            self.notice = Some("Waiting for a CPU reading".into());
+        }
+    }
+
+    fn jump_spike(&mut self, forward: bool) {
+        let has_spike = |&i: &usize| !self.history[i].host().spikes.is_empty();
+        let index = if forward {
+            (self.position + 1..self.history.len()).find(has_spike)
+        } else {
+            (0..self.position + usize::from(!self.paused))
+                .rev()
+                .find(has_spike)
+        };
+        if let Some(i) = index {
+            let spike = *self.history[i]
+                .host()
+                .spikes
+                .iter()
+                .max_by(|a, b| a.rise().total_cmp(&b.rise()))
+                .unwrap();
+            self.core_focus = Some(spike.core);
+            self.jump_to(i);
+            self.notice = Some(format!(
+                "CPU {}   {:.0}% → {:.0}%   +{:.0} pp   ·  , . step spikes  ·  Space resumes",
+                spike.core,
+                spike.previous_percent,
+                spike.cpu_percent,
+                spike.rise()
+            ));
+        } else {
+            self.notice = Some(
+                if forward {
+                    "No later spike in history"
+                } else {
+                    "No earlier spike in history"
+                }
+                .into(),
+            );
+        }
+    }
+
+    pub fn visible_alerts(&self) -> impl Iterator<Item = (usize, &LogEntry)> {
+        let serial = self.serial - (self.history.len() - 1 - self.position) as u64;
+        self.log
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(move |(_, e)| e.sequence <= serial && e.event.kind == EventKind::Alert)
+    }
+
+    pub fn show_alerts(&mut self, index: Option<usize>) {
+        self.switch(Tab::Activity);
+        self.query = "event:alert".into();
+        self.view.filter = Filter::parse(&self.query).unwrap();
+        self.reset_selection();
+        self.rebuild();
+        if let Some(i) = index.and_then(|i| self.events.iter().position(|&v| v == i)) {
+            self.select(i);
+            self.toggle_inspector();
         }
     }
 
@@ -314,7 +468,9 @@ impl App {
     pub fn select(&mut self, index: usize) {
         self.detail_scroll = 0;
         self.selected = index.min(self.len().saturating_sub(1));
-        if self.tab != Tab::Activity && (self.follow.is_some() || self.inspect) {
+        if self.tab == Tab::Cores {
+            self.core_focus = self.core_id();
+        } else if self.tab.process_list() && (self.follow.is_some() || self.inspect) {
             self.follow = self.process().map(Process::key);
         }
     }
@@ -336,17 +492,29 @@ impl App {
             self.back_to_activity();
             return;
         }
+        if tab == Tab::Review && self.tab != Tab::Review {
+            self.before_review = Some((self.view.sort, self.view.reverse));
+            self.view.sort = Sort::Risk;
+            self.view.reverse = false;
+        } else if tab != Tab::Review
+            && self.tab == Tab::Review
+            && let Some((sort, reverse)) = self.before_review.take()
+        {
+            self.view.sort = sort;
+            self.view.reverse = reverse;
+        }
         self.tab = tab;
-        if tab == Tab::Activity {
+        if matches!(tab, Tab::Activity | Tab::Review) {
             self.view.root = None;
         }
+        self.view.suspicious = tab == Tab::Review;
         self.view.tree = tab == Tab::Tree;
         self.reset_selection();
         self.rebuild();
     }
 
     pub fn sort(&mut self, sort: Sort) {
-        if self.tab == Tab::Activity {
+        if !self.tab.process_list() {
             return;
         }
         self.view.reverse = self.view.sort == sort && !self.view.reverse;
@@ -364,7 +532,7 @@ impl App {
     }
 
     fn toggle_threads(&mut self) {
-        if self.tab == Tab::Activity {
+        if !self.tab.process_list() {
             return;
         }
         if !self.inspect {
@@ -377,6 +545,10 @@ impl App {
     }
 
     pub fn toggle_inspector(&mut self) {
+        if self.tab == Tab::Cores {
+            self.jump_peak();
+            return;
+        }
         self.thread_view = false;
         self.detail_scroll = 0;
         self.inspect = !self.inspect && self.process().is_some();
@@ -413,7 +585,7 @@ impl App {
     }
 
     fn toggle_branch(&mut self) {
-        if self.tab == Tab::Activity {
+        if !self.tab.process_list() {
             return;
         }
         let selected = self.process().map(Process::key);
@@ -618,7 +790,17 @@ impl App {
                 self.help_scroll = 0;
             }
             Esc | Char('v') if self.in_context() => self.back_to_activity(),
+            Char('v') if self.tab == self::Tab::Cores => {
+                self.paused = true;
+                self.step = false;
+                self.view.sort = Sort::Cpu;
+                self.view.reverse = false;
+                self.switch(self::Tab::Processes);
+            }
             Char('v') => self.open_event(),
+            Char(',') => self.jump_spike(false),
+            Char('.') => self.jump_spike(true),
+            Char('A') => self.show_alerts(None),
             Esc if self.inspect => self.toggle_inspector(),
             Esc if !self.query.is_empty() => {
                 self.view.filter = Filter::default();
@@ -632,6 +814,9 @@ impl App {
                 self.notice = None;
             }
             Char('/') | F(3) => {
+                if self.tab == self::Tab::Cores {
+                    self.switch(self::Tab::Processes);
+                }
                 self.editor = Some(Editor {
                     text: self.query.clone(),
                     error: None,
@@ -656,6 +841,8 @@ impl App {
             Char('1') => self.switch(self::Tab::Processes),
             Char('2') => self.switch(self::Tab::Tree),
             Char('3') => self.switch(self::Tab::Activity),
+            Char('4') => self.switch(self::Tab::Review),
+            Char('5') => self.switch(self::Tab::Cores),
             Char('t') | F(5) => self.switch(if self.tab == self::Tab::Tree {
                 self::Tab::Processes
             } else {
@@ -673,7 +860,7 @@ impl App {
             Char('[') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_sub(1),
             Char(']') if self.inspect => self.detail_scroll = self.detail_scroll.saturating_add(1),
             Char('h') => self.show_cores = !self.show_cores,
-            Char('b') if self.tab != self::Tab::Activity => {
+            Char('b') if self.tab.process_list() => {
                 self.baseline = if self.baseline.is_none() {
                     Some(self.snapshot.clone())
                 } else {
@@ -681,7 +868,7 @@ impl App {
                 };
                 self.rebuild();
             }
-            Char('f') if self.tab != self::Tab::Activity => {
+            Char('f') if self.tab.process_list() => {
                 self.follow = if self.follow.is_some() {
                     self.inspect = false;
                     None
@@ -696,7 +883,8 @@ impl App {
             Char('a') => self.sort(Sort::Age),
             Char('d') => self.sort(Sort::Growth),
             Char('n') => self.sort(Sort::Name),
-            Char('r') => {
+            Char('x') => self.sort(Sort::Risk),
+            Char('r') if self.tab.process_list() => {
                 self.view.reverse = !self.view.reverse;
                 self.selected = 0;
                 self.rebuild();
@@ -723,6 +911,101 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::empty()));
+    }
+
+    #[test]
+    fn core_peak_and_spike_navigation_track_os_id_and_pause_on_the_sample() {
+        use crate::model::CoreSpike;
+        let mut a = app();
+        for (n, load) in [98.0, 42.0, 91.0].into_iter().enumerate() {
+            let mut frame = fixture(&[(1, 0), (2, 1)]);
+            frame.timestamp_ms += n as u64 * 500;
+            frame.host.core_ids = vec![0, 3];
+            frame.host.cores = vec![Some(40.0), Some(load)];
+            if load >= 90.0 {
+                frame.host.spikes.push(CoreSpike {
+                    core: 3,
+                    previous_percent: 30.0,
+                    cpu_percent: load,
+                });
+            }
+            a.push(Arc::new(frame));
+        }
+        assert!(a.show_cores);
+        press(&mut a, KeyCode::Char('5'));
+        assert_eq!(a.core_id(), Some(3));
+        assert_eq!(a.len(), 2);
+        assert!(a.process().is_none());
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.position, 0);
+        assert!(a.paused && !a.step);
+        press(&mut a, KeyCode::Char('.'));
+        assert_eq!(a.position, 2);
+        press(&mut a, KeyCode::Char(','));
+        assert_eq!(a.position, 0);
+        assert_eq!(a.core_id(), Some(3));
+        press(&mut a, KeyCode::Char('v'));
+        assert_eq!(a.tab, Tab::Processes);
+        assert_eq!(a.process().unwrap().pid, 2);
+        assert!(a.paused);
+    }
+
+    #[test]
+    fn review_preserves_sort_and_links_to_alert_history_and_details() {
+        use crate::model::{Assessment, Finding};
+        let mut a = app();
+        a.sort(Sort::Name);
+        let mut frame = fixture(&[(1, 0), (2, 1)]);
+        frame.processes[1].assessment = Some(Box::new(Assessment {
+            score: 30,
+            findings: vec![Finding {
+                rule: "temp-image".into(),
+                score: 30,
+                reason: "Temp".into(),
+            }],
+        }));
+        frame.events.push(Event {
+            kind: EventKind::Alert,
+            process: frame.processes[1].clone(),
+            new_rules: vec!["temp-image".into()],
+        });
+        a.push(Arc::new(frame));
+        press(&mut a, KeyCode::Char('4'));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a.view.sort, Sort::Risk);
+        assert_eq!(a.process().unwrap().pid, 2);
+        assert_eq!(a.visible_alerts().count(), 1);
+        press(&mut a, KeyCode::Char('A'));
+        assert_eq!(a.tab, Tab::Activity);
+        assert_eq!(
+            a.selected_event().unwrap().event.trigger().unwrap().score,
+            30
+        );
+        press(&mut a, KeyCode::Char('v'));
+        assert_eq!(a.process().unwrap().pid, 2);
+        assert_eq!(a.view.sort, Sort::Name);
+        assert!(a.inspect && a.paused);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.tab, Tab::Activity);
+        assert_eq!(a.query, "event:alert");
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Char('1'));
+        assert_eq!(a.len(), 2);
+        assert!(!a.view.suspicious);
+    }
+
+    #[test]
+    fn all_tabs_cycle_in_both_directions() {
+        let mut tab = Tab::Processes;
+        for expected in Tab::ALL {
+            assert_eq!(tab, expected);
+            tab = tab.next(false);
+        }
+        assert_eq!(tab, Tab::Processes);
+        for expected in Tab::ALL.into_iter().rev() {
+            tab = tab.next(true);
+            assert_eq!(tab, expected);
+        }
     }
 
     #[test]
@@ -766,10 +1049,8 @@ mod tests {
         for id in 1..5 {
             let mut f = fixture(&[(id, 0)]);
             f.timestamp_ms = id as u64;
-            f.events.push(Event {
-                kind: EventKind::Seen,
-                process: f.processes[0].clone(),
-            });
+            f.events
+                .push(Event::new(EventKind::Seen, f.processes[0].clone()));
             a.push(Arc::new(f));
         }
         assert_eq!(a.history.len(), 3);
@@ -854,10 +1135,7 @@ mod tests {
         let gone = a.current().processes[1].clone();
         let mut f = fixture(&[(1, 0), (2, 1)]);
         f.processes[1].start_id = 2;
-        f.events.push(Event {
-            kind: EventKind::Gone,
-            process: gone.clone(),
-        });
+        f.events.push(Event::new(EventKind::Gone, gone.clone()));
         a.push(Arc::new(f));
         a.switch(Tab::Activity);
         press(&mut a, KeyCode::Char('/'));

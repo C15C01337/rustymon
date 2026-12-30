@@ -3,7 +3,7 @@ use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -201,6 +201,25 @@ impl EventKind {
 pub struct Event {
     pub kind: EventKind,
     pub process: Process,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_rules: Vec<CompactString>,
+}
+
+impl Event {
+    pub fn new(kind: EventKind, process: Process) -> Self {
+        Self {
+            kind,
+            process,
+            new_rules: Vec::new(),
+        }
+    }
+
+    pub fn trigger(&self) -> Option<&Finding> {
+        self.process
+            .findings()
+            .iter()
+            .find(|f| self.new_rules.contains(&f.rule))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

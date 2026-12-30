@@ -171,7 +171,6 @@ impl Args {
         let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
         let batch = self.once
             || self.spikes
-            || self.cores
             || self.json
             || self.instant
             || self.count.is_some()
@@ -393,8 +392,20 @@ impl Args {
                     out,
                     &e.process,
                     0,
-                    self.suspicious || e.kind == crate::model::EventKind::Alert,
+                    self.suspicious && e.new_rules.is_empty(),
                 )?;
+                for hit in e
+                    .process
+                    .findings()
+                    .iter()
+                    .filter(|f| e.new_rules.contains(&f.rule))
+                {
+                    writeln!(
+                        out,
+                        "      NEW  +{:<3} {:<20}  {}",
+                        hit.score, hit.rule, hit.reason
+                    )?;
+                }
             }
             return Ok(());
         }

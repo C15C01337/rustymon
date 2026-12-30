@@ -108,6 +108,28 @@ fn content(app: &App, p: &Process, side: bool, width: u16) -> Vec<Line<'static>>
             AMBER,
         ));
     }
+    if let Some(a) = &p.assessment {
+        lines.push(Line::styled(
+            format!("RISK  {} / 100", a.score),
+            bold(risk_color(a.score)),
+        ));
+        for f in &a.findings {
+            let tag = if app
+                .selected_event()
+                .is_some_and(|e| e.event.new_rules.contains(&f.rule))
+            {
+                "  NEW"
+            } else {
+                ""
+            };
+            lines.push(Line::styled(
+                format!("+{}  {}{tag}", f.score, f.rule),
+                bold(risk_color(f.score)),
+            ));
+            lines.push(Line::styled(f.reason.to_string(), fg(FG)));
+        }
+        lines.push(Line::default());
+    }
     if side {
         lines.push(metric(
             "State",

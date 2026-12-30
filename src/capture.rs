@@ -71,7 +71,7 @@ impl Replay {
         }
         let mut frame: Frame = serde_json::from_str(&self.line)
             .map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
-        if frame.version != VERSION {
+        if !matches!(frame.version, 1 | VERSION) {
             return Err(invalid("unsupported snapshot version"));
         }
         let host = &frame.host;
@@ -118,6 +118,16 @@ impl Replay {
                 if a.score != total {
                     return Err(invalid("inconsistent risk score"));
                 }
+            }
+        }
+        for e in &frame.events {
+            if (e.kind == crate::model::EventKind::Alert) == e.new_rules.is_empty()
+                || e.new_rules.len() > e.process.findings().len()
+                || e.new_rules
+                    .iter()
+                    .any(|id| !e.process.findings().iter().any(|f| f.rule == id))
+            {
+                return Err(invalid("inconsistent alert triggers"));
             }
         }
         if let Some(group) = &mut frame.thread_sample {
@@ -180,6 +190,44 @@ mod tests {
         assert_eq!(first.by_pid(10).unwrap().name, "�[H");
         assert!(source.next(&Request::default()).unwrap().is_some());
         assert!(source.next(&Request::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn version_one_and_untrusted_findings_replay_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.jsonl");
+        let read = || {
+            Source::open(Some(&path), Options::default())
+                .unwrap()
+                .next(&Request::default())
+        };
+        let mut legacy = serde_json::to_value(fixture(&[(1, 0)])).unwrap();
+        legacy["version"] = 1.into();
+        let host = legacy["host"].as_object_mut().unwrap();
+        for name in ["cached_exits", "core_ids", "spikes", "detection"] {
+            host.remove(name);
+        }
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let old = read().unwrap().unwrap();
+        assert_eq!(old.host.load(3), Some(42.0));
+        assert_eq!(old.processes[0].risk(), 0);
+        let mut f = fixture(&[(1, 0)]);
+        f.processes[0].assessment = Some(Box::new(crate::model::Assessment {
+            score: 32,
+            findings: vec![crate::model::Finding {
+                score: 32,
+                rule: "test".into(),
+                reason: "unsafe\x1b[2J".into(),
+            }],
+        }));
+        std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(
+            read().unwrap().unwrap().processes[0].findings()[0].reason,
+            "unsafe�[2J"
+        );
+        f.processes[0].assessment.as_mut().unwrap().score = 47;
+        std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+        assert!(read().is_err());
     }
 
     #[test]

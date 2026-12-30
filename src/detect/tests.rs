@@ -122,10 +122,8 @@ fn streaks_reset_on_false_and_pid_reuse_and_alerts_only_fire_on_entry() {
         let mut f = task(Platform::Linux, "worker");
         f.processes[0].start_id = start;
         f.processes[0].cpu_percent = Some(cpu);
-        f.events.push(Event {
-            kind: EventKind::Cpu,
-            process: f.processes[0].clone(),
-        });
+        f.events
+            .push(Event::new(EventKind::Cpu, f.processes[0].clone()));
         d.inspect(&mut f, last.as_ref(), now, |_| None);
         assert_eq!(f.processes[0].risk(), risk);
         assert_eq!(f.events[0].process.risk(), risk);

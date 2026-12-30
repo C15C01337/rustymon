@@ -23,7 +23,9 @@ use windows_sys::Win32::{
     },
 };
 
-use super::render::{AMBER, BASE, BLUE, CORAL, DIM, FOCUS, GREEN, HEADER, MUTE, VIOLET};
+use super::render::{
+    AMBER, BASE, BLUE, BORDER, CORAL, DIM, FOCUS, GREEN, HEADER, MUTE, SHADE, VIOLET,
+};
 
 fn mode(handle: HANDLE) -> Option<u32> {
     let mut value = 0;
@@ -185,7 +187,7 @@ impl Drop for Console {
 fn encode(cell: &Cell) -> CHAR_INFO {
     let fg = match cell.fg {
         BASE => 0,
-        MUTE => 8,
+        MUTE | BORDER | SHADE => 8,
         DIM => 7,
         GREEN => 10,
         BLUE => 11,
@@ -199,6 +201,10 @@ fn encode(cell: &Cell) -> CHAR_INFO {
         HEADER => 1,
         FOCUS => 3,
         GREEN => 10,
+        AMBER => 14,
+        BLUE => 11,
+        VIOLET => 13,
+        CORAL => 12,
         _ => 0,
     };
     let attributes = if cell.modifier.contains(Modifier::REVERSED) {

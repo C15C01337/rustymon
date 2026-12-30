@@ -1,7 +1,7 @@
 //! Most processes are idle between scans. Share equal readings between history
 //! frames while retaining exact ages (including the host's sub-second rounding).
 //! Only the current view needs a flat array of full processes.
-use crate::model::{Frame, Host, Key, Process};
+use crate::model::{Frame, Host, Io, Key, Process};
 use std::rc::Rc;
 
 struct Reading {
@@ -12,13 +12,24 @@ struct Reading {
 pub struct Saved {
     metadata: Frame,
     readings: Vec<Reading>,
+    pub io: Option<Io>,
+    pub partial: bool,
 }
 
 impl Saved {
     pub fn capture(frame: &Frame, previous: Option<&Self>) -> Self {
         let mut old = previous.map_or(&[][..], |saved| saved.readings.as_slice());
         let mut readings = Vec::with_capacity(frame.processes.len());
+        let mut io = None::<Io>;
+        let mut partial = false;
         for p in &frame.processes {
+            if let Some(v) = p.io_bytes_per_sec {
+                let total = io.get_or_insert_default();
+                total.read = total.read.saturating_add(v.read);
+                total.write = total.write.saturating_add(v.write);
+            } else {
+                partial |= p.io_bytes.is_none() && frame.host.io_enabled;
+            }
             while old.first().is_some_and(|r| r.data.pid < p.pid) {
                 old = &old[1..];
             }
@@ -45,7 +56,16 @@ impl Saved {
             events: frame.events.clone(),
             thread_sample: frame.thread_sample.clone(),
         };
-        Self { metadata, readings }
+        Self {
+            metadata,
+            readings,
+            io,
+            partial,
+        }
+    }
+
+    pub fn timestamp(&self) -> u64 {
+        self.metadata.timestamp_ms
     }
 
     pub fn host(&self) -> &Host {
