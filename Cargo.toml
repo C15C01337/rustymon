@@ -1,9 +1,9 @@
 [package]
 name = "rustymon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "A native process monitor with a live terminal dashboard and rewindable activity history"
+description = "A fast terminal process monitor with per-core spike history and explainable local triage for Linux and Windows"
 license = "MIT"
 repository = "https://github.com/C15C01337/rustymon"
 readme = "README.md"
