@@ -1,124 +1,141 @@
 # RustyMon
 
-A read-only Rust process monitor for Linux and Windows. Find a CPU spike, focus on its process tree, compare memory against a baseline and rewind to the sample where a watch fired. The default screen puts CPU, resident memory, I/O and the busiest processes first.
+**A Rust process monitor for Linux and Windows.** Follow CPU spikes back to the sample where they happened, see which processes got busier, and review suspicious behavior with a reason for every flag. Everything runs locally in one read-only executable.
 
-![RustyMon dashboard with eight logical CPU meters and a live process table](docs/dashboard.png)
+[Downloads](#download-and-run) · [Rule guide](docs/rules.md) · [Benchmarks](docs/performance.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
-*The screenshot shows a replay of synthetic data. The [performance report](docs/performance.md) uses measurements from a real Linux host.*
+![RustyMon process dashboard showing a jump on CPU 6, eight CPU histories and the process table](docs/dashboard.png)
 
-## Start here
+*Real terminal captures from the included [synthetic session](examples/demo.jsonl). See also the [80×24 layout](docs/narrow.png), [thread inspector](docs/threads.png) and [process lineage](docs/lineage.png).*
 
-Extract the archive for your platform and run the executable from a terminal.
+## Download and run
 
-| Platform | Command |
+| RustyMon 0.2.0 | Extract the archive, open the `rustymon` directory and run |
 | --- | --- |
-| Linux | `./rustymon` |
-| Windows PowerShell | `.\rustymon.exe` |
+| [Linux x86-64](https://github.com/C15C01337/rustymon/raw/refs/heads/dist/v0.2.0/rustymon-0.2.0-linux-x86_64.tar.gz) | `./rustymon` |
+| [Linux ARM64](https://github.com/C15C01337/rustymon/raw/refs/heads/dist/v0.2.0/rustymon-0.2.0-linux-arm64.tar.gz) | `./rustymon` |
+| [Windows x86-64](https://github.com/C15C01337/rustymon/raw/refs/heads/dist/v0.2.0/rustymon-0.2.0-windows-x86_64.zip) | `.\rustymon.exe` in PowerShell |
+| [Source code](https://github.com/C15C01337/rustymon/raw/refs/heads/dist/v0.2.0/rustymon-0.2.0-source.zip) | `cargo run --release --locked` |
 
-To build from source, install a [Rust toolchain](https://www.rust-lang.org/tools/install) with Rust 1.89 or newer and a native linker. On Windows, the MSVC toolchain uses the C++ build tools and Windows SDK.
+The [versioned downloads](https://github.com/C15C01337/rustymon/tree/dist/v0.2.0) include [SHA-256 checksums](https://github.com/C15C01337/rustymon/blob/dist/v0.2.0/rustymon-0.2.0-SHA256SUMS.txt). Compare the hash of the downloaded file with `sha256sum` on Linux or `Get-FileHash` in PowerShell. Linux binaries are statically linked with musl. The Windows build uses the GNU target.
 
-```sh
-cargo run --release --locked
-```
-
-The executable is in `target/release/`. No background service is needed. Use a UTF-8 terminal, preferably 100×24 or larger. At 122×21 or larger the inspector opens beside the table. Smaller screens stack it underneath. Set `NO_COLOR=1` for monochrome or use `--no-mouse` for native terminal text selection.
-
-To explore without collecting anything, try the included 24-second synthetic session. Press **h** for the dashboard above or **3** to explore the events. PID 4412 has sample thread data.
+Use a UTF-8 terminal. Try the demo without reading any local processes.
 
 ```sh
 ./rustymon --replay examples/demo.jsonl
 ```
 
-In PowerShell use `.\rustymon.exe --replay examples\demo.jsonl`. To start in the [split thread view](docs/threads.png), append `--threads 4412`.
+In PowerShell, run `.\rustymon.exe --replay examples\demo.jsonl`. The recording has 48 samples, eight logical CPUs, a dozen threads for PID 4412 and five rule alerts. Press **?** for help or **q** to quit.
 
-### A first investigation
+## Find the cause of a spike
 
-1. The busiest processes appear first. Press **m** to sort by memory and **c** to return to CPU order. Repeating a sort key reverses it. Press **h** for per-core meters.
-2. Select a process and press **Enter** to keep it selected as the list changes. The inspector shows resource trends, peaks, its parent and available live details. Press **T** to rank individual threads.
-3. Press **s** to isolate the process and its descendants. Press **2** for the tree. The **Listed** line sums CPU, RSS and threads for the rows included in the list, excluding folded and filtered rows. Shared memory can appear in multiple RSS values.
-4. Press **b** to set the current snapshot as a baseline, then **d** to sort by RSS change since that moment. A second **b** restores change since the previous sample.
-5. Type `/cpu>80 | growth>64M`, press **Enter**, then **w**. Press **Esc** to clear the display filter while keeping the watch. A star identifies a current match. The watch checks all sampled processes and logs a new event on entry into the condition.
-6. Press **3** to see activity. Select a **WATCH** event and press **v** to inspect its snapshot. **Esc** goes back, **Space** resumes and **q** exits.
+![Cores view with a selected CPU, spike times, histories and the busiest processes at the sample](docs/cores.png)
+
+1. Press **5** or click a CPU chart. Select a logical CPU with **↑** or **↓**. **Enter** pauses on its highest reading in the retained history up to the current sample.
+2. Press **,** or **.** to step between spike samples. The default trigger requires both a load of at least **75%** and a rise of at least **30 percentage points** from the previous reading. Adjust both with `--spike-at 85 --spike-rise 40`.
+3. Press **v** to see processes at that instant. Press **l** to rank by CPU increase, then **Enter** to inspect a process or **T** for threads. The process list covers **all CPUs**. These samples can help identify likely contributors, but they cannot prove which task ran on a particular CPU.
+4. Press **←** and **→** to compare neighboring samples. **Space** resumes.
+
+Process CPU uses 100% per logical CPU. A multithreaded process can exceed 100%. Each logical CPU and the host total range from 0 to 100%. Host and process rates need two counter readings. Changes in rates need three.
+
+## Review suspicious processes
+
+![Review view listing four flagged processes, the selected row's two findings and five recent alerts](docs/review.png)
+
+**4 Review** ranks active findings by score and shows how many executable paths were readable. **Enter** opens the inspector, **v** shows the parent branch and **A** opens the alert history. From Activity, press **v** to return to the matching snapshot.
+
+The built-in rules check executable locations, certain system-like names and unusual parent-child pairs. The score is a review priority, with a maximum of 100. Routine software can trigger these heuristics. Verify each finding against the workload and expected image path. RustyMon takes no action against a process.
+
+```sh
+rustymon --suspicious --filter 'risk>=70'
+rustymon --rules examples/rules.json --list-rules
+rustymon --rules examples/rules.json --suspicious
+rustymon --events --filter 'event:alert' --json --count 0
+```
+
+The [rule guide](docs/rules.md) covers all built-ins, exact path exceptions, sustained conditions and coverage limits. Use `--fresh` to refresh cached metadata every sample or `--no-detect` to turn off rule evaluation and its image lookups.
 
 ## Keyboard and mouse
 
 | Keys | Action |
 | --- | --- |
-| `1` `2` `3` or `Tab` | Processes, tree, activity |
-| `↑` `↓` or `k` `j` | Select a row. Page Up, Page Down, Home and End move further |
-| `Enter` · `T` · `[` `]` | Inspect, toggle thread view, scroll the inspector |
-| `f` · `u` | Follow a PID and creation stamp, jump to its visible parent |
-| `t` · `z` · `s` | Toggle tree, fold or expand a branch, isolate or release a branch |
-| `c` `m` `d` `i` | Sort by CPU, RSS, RSS change or total read + write rate |
-| `p` `n` `a` · `r` | Sort by PID, name or age, reverse order |
-| `b` · `h` | Toggle memory baseline, toggle logical CPU meters |
-| `/` · `Ctrl+U` | Edit the filter, clear the text while editing |
-| `w` | Copy the applied filter into a watch, or stop the existing watch |
-| `e` · `v` | Toggle activity, open a retained snapshot for an event |
-| `Space` · `←` `→` | Pause or resume, step backward or forward. At the newest frame, right requests one sample |
-| `+` `-` | Halve or double the refresh period within 50–60,000 ms |
-| `Esc` · `?` · `q` | Back or clear, show help, quit |
+| **1** **2** **3** **4** **5** | Processes, Tree, Activity, Review, Cores. **Tab** and **Shift+Tab** cycle views |
+| **↑** **↓** or **k** **j** | Select. Page Up, Page Down, Home and End move further |
+| **Enter** · **T** · **[** **]** | Inspect, toggle thread detail, scroll the inspector |
+| **f** · **u** | Follow a process instance, jump to its visible parent |
+| **t** · **z** · **s** | Toggle tree, fold or expand, isolate a branch or release it |
+| **c** **l** **m** **d** **i** **x** | Sort by CPU, CPU rise, RSS, RSS change, total I/O or risk |
+| **p** **n** **a** · **r** | Sort by PID, name or age. Repeat a key or press **r** to reverse |
+| **b** | Pin the current memory baseline, or return to per-sample change |
+| **h** · **H** | Toggle dashboard CPU charts, toggle compact layout |
+| **/** · **Ctrl+U** · **w** | Edit a filter, clear input, arm or stop a watch |
+| **e** · **A** · **v** | Toggle Activity, show alerts, open the selected context |
+| **,** **.** · **←** **→** | Step through spikes or individual samples. Right at the latest frame requests one sample |
+| **Space** · **+** **-** | Pause or resume, halve or double the refresh period |
+| **Esc** · **?** · **q** | Back or clear, help, quit |
 
-Click tabs and column headings to change views or sort. Click a selected row to inspect it. The wheel scrolls the list, inspector or help panel. Switching to Activity clears the branch restriction.
+Click tabs, CPU charts or column headings to navigate. Click the selected process to inspect it. The wheel scrolls the list, inspector or help. Use `--no-mouse` for native terminal selection or set `NO_COLOR=1` for monochrome. The inspector moves below the table on narrow screens.
 
 ## Filters and watches
 
-A space means AND. A pipe means OR. Prefix a single test with `!` to negate it. Use double quotes to group spaces in names. Text searches are case-insensitive substrings. A bare number also matches an exact PID.
+Press **/**, type an expression and press **Enter**. Terms separated by spaces must all match. A pipe separates alternatives. Prefix a test with `!` to invert it. Double quotes preserve spaces in text. A bare word matches a process name substring, ignoring case. A bare number also matches an exact PID.
 
-| Example | Meaning |
+| Expression | What to look for |
 | --- | --- |
-| `name:"worker pool" !state:z` | Worker processes excluding zombies |
-| `pid:1240 \| ppid:1240` | One PID or its direct children |
-| `mem>=256M age<10m` | At least 256 MiB resident, younger than ten minutes |
-| `growth>16M \| io>10M/s` | Resident memory increase or high combined throughput |
+| `name:"worker pool" !state:z` | A worker name excluding zombies |
+| `pid:1240 \| ppid:1240` | PID 1240 or a direct child |
+| `rise>=30pp cpu>=75` | A process whose CPU climbed by at least 30 points to at least 75% |
+| `mem>=256M age<10m` | Large young processes |
+| `growth>16M \| io>10M/s` | Rapid RSS growth or heavy combined I/O |
+| `suspicious !rule:temp-image` | Flagged rows excluding those with a temporary image finding |
 | `event:gone` | Disappearances in Activity or event output |
 
-Numeric fields are `pid`, `ppid`, `session`, `threads`, `handles` (Windows), `cpu`, `mem` or `rss`, `growth` or `delta`, `age`, `read`, `write` and `io`. Operators are `:`, `=`, `!=`, `>`, `>=`, `<` and `<=`. Sizes use bytes or binary K, M, G and T units. Rates are bytes per second. Age accepts seconds, minutes, hours or days via `s`, `m`, `h`, `d`. CPU accepts a percentage with or without `%`. Unknown numeric values fail comparisons.
+**w** copies the current process filter into a watch. **Esc** then clears the filter while the watch remains active. A star indicates a current match. A **WATCH** event fires when a process enters the condition. Watches check all sampled processes and always use interval growth. Set **b** to compare displayed RSS against a pinned sample, then press **d** to find the largest increases.
 
-`name`, `state` and `event` accept `:`, `=` and `!=`. States include running (R), ready (Q), sleeping (S), waiting (W), blocked (D), stopped (T), zombie (Z), idle (I), dead (X) and unknown (?). Watches accept process conditions only. A watch evaluates interval growth even when the display has a pinned baseline.
+Numeric fields include `pid`, `ppid`, `session`, `threads`, `handles` (Windows), `cpu`, `rise`, `risk`, `mem` or `rss`, `growth` or `delta`, `age`, `read`, `write` and `io`. Use `:`, `=`, `!=`, `>`, `>=`, `<` or `<=`. Sizes use bytes or binary K, M, G and T units. Rates use bytes per second. Age accepts `s`, `m`, `h` or `d`. Unknown numbers fail comparisons. Text fields `name`, `state`, `rule` and `event` accept `:`, `=` and `!=`. Event filters apply to Activity and event output.
 
 ## Command line
 
-Examples assume the binary is on PATH. From an extracted archive use the relative command for your platform above.
+Examples below assume the executable is on PATH. For an unpacked binary, use the relative path shown in the [download table](#download-and-run).
 
 ```sh
+rustymon --once --sort rise --limit 10
+rustymon --threads 1234 --once -i 250
 rustymon --tree --filter 'mem>64M !chrome'
-rustymon --once --sort mem --limit 10
-rustymon --threads 1234 --once --interval 250
-rustymon --json --count 10 --interval 250
-rustymon --events --json --watch 'cpu>80 | growth>64M' --filter 'event:watch' --count 0
+rustymon --cores --json --count 10 -i 250
+rustymon --spikes --count 0 --json
+rustymon --events --watch 'growth>64M' --filter 'event:watch' --count 0
 rustymon --record run.jsonl --events --count 60
-rustymon --replay run.jsonl
-rustymon --replay run.jsonl --json --events --filter 'event:cpu'
-rustymon --bench 500
+rustymon --replay run.jsonl --suspicious
+rustymon --bench 500 --json
 rustymon --help
 ```
 
-- Interactive refresh defaults to 500 ms. The first live frame appears immediately. Rates need two observations.
-- `--once` waits one interval for measured rates. `--instant` skips that wait. `--count N` counts snapshots, even on quiet frames with zero events. Zero streams until interrupted or the recording ends.
-- Redirecting stdin or stdout selects batch mode. A live batch defaults to one snapshot. A batch replay reads the whole file unless limited by `--once` or `--count`.
-- `--json` prints one JSON object per snapshot. With `--events` it prints one per matching event instead. `--limit` applies per snapshot. `--threads PID` opens that PID in the TUI and restricts batch rows to that PID.
-- `--no-io` omits per-process I/O. Linux also offers `--workers 2` through `--workers 16` for concurrent reads. Start with the default one reader, then compare [scan latency and CPU cost](docs/performance.md) on your workload.
+- The TUI starts immediately and refreshes every 500 ms. `--interval` accepts 50–60,000 ms. `--compact` keeps sampling and history active while reducing chart redraws.
+- Redirecting input or output selects batch mode. Live batches default to one snapshot. `--once` waits for measured rates. `--instant` skips warmup. `--count` counts samples, including quiet ones. Zero streams until interrupted or the recording ends.
+- `--json` writes one JSON object per snapshot. With `--events` or `--spikes` it writes one object per matching event or spike. `--limit` applies within each snapshot. Standalone batch `--cores` and `--spikes` skip process enumeration unless a recording, watch or custom policy needs it.
+- `--no-io` disables per-process I/O collection. Linux supports `--workers 1` through `--workers 16`. Compare [scan latency, CPU use and terminal traffic](docs/performance.md) before increasing the reader count.
 
-## Recording and history
+## History, recordings and privacy
 
-`--record FILE` creates a new, unfiltered JSON Lines file. It refuses to overwrite an existing path. Linux requests owner-only permissions. Recordings include process names, IDs, counters, events and any requested thread data. They omit the live inspector's owner, image path and command line. Treat recordings as potentially sensitive. Disk use grows with every sample. Use a finite `--count` for a bounded session.
+`--record FILE` creates a new, unfiltered JSON Lines file. It refuses to overwrite an existing path. Linux requests owner-only permissions. Recordings include names, IDs, counters, findings, events and any requested thread samples. They omit the live inspector's owner, executable path and command line. Names and custom rule reasons can still be sensitive. Disk use grows with every sample. Use a finite `--count` for a bounded session.
 
-`--replay FILE` reads recorded data without querying processes on the machine playing it back. The interactive playback interval controls speed. Rates retain their recorded values. Each version 1 line contains a UTC Unix timestamp in milliseconds, interval, scan time in microseconds, platform, host metrics, processes, events and an optional `thread_sample`. Unknown rates are JSON `null`. The reader rejects duplicate PIDs, unsupported versions and lines larger than 64 MiB.
+`--replay FILE` reads version 1 or 2 recordings without querying local processes. Playback speed changes the delay between frames and leaves recorded rates intact. New version 2 snapshots include UTC Unix time in milliseconds, scan duration in microseconds, platform, host counters, logical CPU IDs, spikes, processes, events and optional thread data. Unavailable rates are JSON `null`. The reader rejects duplicate PIDs, invalid versions and lines larger than 64 MiB.
 
-The interactive history defaults to 60 snapshots. `--history` accepts 1–600. A second cap of 32,768 process, event and thread rows limits memory, always keeping the latest snapshot. The activity log keeps up to 2,048 events separately. Enter can still inspect an event after its snapshot expires. For **GONE**, **v** opens the previous snapshot where the process was visible. Pausing stops new requests. One in-flight scan can finish and be recorded.
+History defaults to 60 snapshots. `--history` accepts 1–600. A second limit of 32,768 combined process, event, core, spike and thread rows bounds rewind, always keeping the latest snapshot. Activity retains up to 2,048 events separately. For **GONE**, **v** opens the previous sample where the process was visible. Pausing stops new requests. One in-flight scan can finish and be recorded.
 
 ## Reading the numbers
 
-- Process CPU uses **100% per logical CPU**. A multithreaded process can exceed 100%. Host CPU is normalized to 0–100%. Rates use monotonic time at the process read on Linux or the table query on Windows. At short intervals, clock ticks can briefly put even a busy single thread above 100%. Increase the interval for smoother readings.
-- RSS is resident memory on Linux and working set on Windows. Linux reports an approximate RSS in [proc PID stat](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html). Host used RAM is total minus available memory.
-- Linux I/O uses [read_bytes and write_bytes](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html). Windows uses [read and write transfer counters](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-io_counters). These counters have different accounting rules. Dashboard rates sum measured processes and can differ from physical device throughput.
-- A dot in a rate or change column means zero. A dash means unavailable, reset or awaiting another sample. **READ~** and **WRITE~** indicate missing counters. Skipped rows can result from access restrictions or processes exiting during collection. Open the inspector only when appropriate because command lines can contain secrets.
-- Activity reports first observations after startup (**SEEN**), disappearances (**GONE**), name changes (**RENAME**), crossings of 80% CPU or 10 MiB/s combined I/O, single-sample RSS increases of at least 16 MiB (**GROW**) and entries into a custom watch condition (**WATCH**).
+- RSS is approximate resident memory on Linux and working set on Windows. Shared pages can count toward multiple processes. Host memory used equals total minus available. The **Listed** line sums only visible list members, excluding filtered and folded rows.
+- Linux uses [process I/O counters](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html) and Windows uses [transfer counters](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-io_counters). Accounting differs. The summed rates can differ from physical disk throughput. A tilde beside READ or WRITE means some counters were missing.
+- A dot indicates zero in rate or change columns. A dash means unavailable, reset or awaiting another reading. Timing granularity can produce brief overshoots at short intervals.
+- Activity includes **SEEN**, **GONE**, **RENAME**, crossings of 80% CPU or 10 MiB/s combined I/O, interval RSS increases of at least 16 MiB (**GROW**), **WATCH** and **ALERT**.
 
-RustyMon combines an interactive process view inspired by [htop](https://htop.dev/) with a sampled timeline. Processes that start and exit between scans can go unseen. Access changes can also cause rows to appear or disappear. For individual file operations, Registry changes and thread events on Windows, [Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon) provides operation-level tracing. RustyMon does not install a driver or modify monitored processes.
+RustyMon draws inspiration from [htop](https://htop.dev/). Sampling can miss short-lived processes, and access changes can cause rows to appear or disappear. For individual file operations, Registry changes or thread events on Windows, [Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon) provides operation-level tracing.
 
-## Development
+## Build and test
+
+Use [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer with a native linker. On Windows, the MSVC toolchain uses the C++ build tools and Windows SDK.
 
 ```sh
 cargo fmt --all --check
@@ -127,4 +144,4 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-Linux contributors can run `python3 tools/smoke_tui.py` after the release build to exercise a real pseudo-terminal, including resize, pause, stepping, watch capture, replay, terminal restoration and abrupt disconnection. See [performance and implementation notes](docs/performance.md) for benchmark instructions and platform details.
+Run the binary from `target/release/`. On Linux, `python3 tools/smoke_tui.py` tests real terminal input, resize, history, review, replay and terminal restoration. See [release build instructions](docs/build.md) for cross-compilation and packaging.
