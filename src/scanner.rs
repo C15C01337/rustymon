@@ -34,6 +34,7 @@ impl Default for SpikeRule {
 
 pub struct Options {
     pub io_enabled: bool,
+    pub cores_only: bool,
     pub workers: usize,
     pub fresh: bool,
     pub spike: SpikeRule,
@@ -44,6 +45,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             io_enabled: true,
+            cores_only: false,
             workers: 1,
             fresh: false,
             spike: SpikeRule::default(),
@@ -55,6 +57,7 @@ impl Default for Options {
 /// Rate calculations use monotonic time. Wall time is strictly a display/recording label.
 pub struct Scanner {
     collector: Collector,
+    cores_only: bool,
     previous: Option<(Instant, Arc<Frame>)>,
     cpu: CpuTime,
     cores: Vec<CpuTime>,
@@ -71,6 +74,7 @@ impl Scanner {
 
     pub fn new(options: Options) -> io::Result<Self> {
         Ok(Self {
+            cores_only: options.cores_only,
             collector: Collector::new(options.io_enabled, options.workers, options.fresh)?,
             spike: options.spike,
             detector: options.detector,
@@ -93,7 +97,11 @@ impl Scanner {
             cores,
             mut processes,
             mut thread_sample,
-        } = self.collector.sample(req.threads)?;
+        } = if self.cores_only {
+            self.collector.sample_cpus()?
+        } else {
+            self.collector.sample(req.threads)?
+        };
         if let Some(group) = &mut thread_sample {
             group.entries.sort_unstable_by_key(|t| t.tid);
         }

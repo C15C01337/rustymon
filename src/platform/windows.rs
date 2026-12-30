@@ -64,21 +64,8 @@ impl Collector {
         })
     }
 
-    pub fn sample(&mut self, thread_pid: Option<u32>) -> io::Result<Sample> {
+    pub fn sample_cpus(&mut self) -> io::Result<Sample> {
         let mut sample = Sample::default();
-        let mut mem = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: mem has the size and layout requested by GlobalMemoryStatusEx.
-        if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        sample.host.memory_total = mem.ullTotalPhys;
-        sample.host.memory_used = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
-        // SAFETY: GetTickCount64 takes no parameters and reads system uptime.
-        sample.host.uptime_secs = unsafe { GetTickCount64() } / 1000;
-        sample.host.io_enabled = self.io_enabled;
         let mut used = 0;
         // SAFETY: the contiguous, initialized array is writable up to the supplied byte size.
         let status = unsafe {
@@ -104,6 +91,25 @@ impl Collector {
             sample.cores.push(time);
         }
 
+        Ok(sample)
+    }
+
+    pub fn sample(&mut self, thread_pid: Option<u32>) -> io::Result<Sample> {
+        let mut sample = self.sample_cpus()?;
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: mem has the size and layout requested by GlobalMemoryStatusEx.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sample.host.memory_total = mem.ullTotalPhys;
+        sample.host.memory_used = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
+        // SAFETY: GetTickCount64 takes no parameters and reads system uptime.
+        sample.host.uptime_secs = unsafe { GetTickCount64() } / 1000;
+        sample.host.io_enabled = self.io_enabled;
+        let mut used = 0;
         let now = FILETIME_EPOCH
             + (SystemTime::now()
                 .duration_since(UNIX_EPOCH)

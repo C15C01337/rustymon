@@ -60,7 +60,7 @@ pub struct Args {
     #[arg(long, conflicts_with = "replay")]
     pub no_detect: bool,
     /// Show logical CPU load and spike markers
-    #[arg(long, conflicts_with_all = ["events","tree","threads","filter","bench"])]
+    #[arg(long, conflicts_with_all = ["events","tree","threads","filter"])]
     pub cores: bool,
     /// Stream only per-core spikes in batch mode
     #[arg(long, conflicts_with_all = ["cores","events","tree","threads","filter","bench"])]
@@ -133,7 +133,24 @@ impl Args {
         let workers = 1;
         let filter = Filter::parse(&self.filter)
             .map_err(|s| io::Error::new(io::ErrorKind::InvalidInput, s))?;
-        let detector = if self.no_detect || self.replay.is_some() {
+        let batch = self.once
+            || self.bench.is_some()
+            || self.spikes
+            || self.json
+            || self.instant
+            || self.count.is_some()
+            || self.limit.is_some()
+            || !io::stdout().is_terminal()
+            || !io::stdin().is_terminal();
+        // Interactive tabs, watches and recordings can all need the full table.
+        // A standalone core stream only needs the native processor counters.
+        let cores_only = batch
+            && (self.cores || self.spikes)
+            && self.record.is_none()
+            && self.watch.is_none()
+            && self.rules.is_none()
+            && !self.list_rules;
+        let detector = if cores_only || self.no_detect || self.replay.is_some() {
             None
         } else {
             let d = Detector::load(self.rules.as_deref(), self.fresh)?;
@@ -144,8 +161,9 @@ impl Args {
         };
         let options = Options {
             detector,
-            io_enabled: !self.no_io,
-            workers,
+            cores_only,
+            io_enabled: !self.no_io && !cores_only,
+            workers: if cores_only { 1 } else { workers },
             fresh: self.fresh,
             spike: SpikeRule {
                 load: self.spike_at,
@@ -169,14 +187,6 @@ impl Args {
         };
         let source = Source::open(self.replay.as_deref(), options)?;
         let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
-        let batch = self.once
-            || self.spikes
-            || self.json
-            || self.instant
-            || self.count.is_some()
-            || self.limit.is_some()
-            || !io::stdout().is_terminal()
-            || !io::stdin().is_terminal();
         if batch {
             self.batch(source, recorder, &view)
         } else {
@@ -199,13 +209,16 @@ impl Args {
         let mut emitted = 0;
         let req = self.request();
         if !replay && !self.instant {
-            let start = Instant::now();
-            source.next(&Request {
-                threads: self.threads,
-                watch: None,
-                warmup: true,
-            })?;
-            thread::sleep(interval.saturating_sub(start.elapsed()));
+            // One rate compares two counters. A spike compares two rates.
+            for _ in 0..=usize::from(self.spikes) {
+                let start = Instant::now();
+                source.next(&Request {
+                    threads: self.threads,
+                    watch: None,
+                    warmup: true,
+                })?;
+                thread::sleep(interval.saturating_sub(start.elapsed()));
+            }
         }
         loop {
             let start = Instant::now();
@@ -499,6 +512,7 @@ fn print_process(out: &mut impl Write, p: &Process, depth: usize, explain: bool)
 
 fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
     let io_enabled = options.io_enabled;
+    let cores_only = options.cores_only;
     let fresh = options.fresh;
     let detection = options.detector.is_some();
     #[cfg(windows)]
@@ -507,7 +521,7 @@ fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let workers = scanner.reader_count();
     let start = Instant::now();
-    let _ = scanner.next(&Request::default())?;
+    let cores = scanner.next(&Request::default())?.host.cores.len();
     let cold_us = start.elapsed().as_micros() as u64;
     let mut times = Vec::with_capacity(n as usize);
     let mut total_processes = 0_u64;
@@ -533,18 +547,22 @@ fn benchmark(n: u32, options: Options, json: bool) -> io::Result<()> {
             out,
             "{}",
             serde_json::json!({
-                "scans":n, "workers": workers, "io_enabled":io_enabled, "mean_processes":avg_processes,
+                "scans":n, "cores_only":cores_only, "logical_cpus":cores, "workers": workers, "io_enabled":io_enabled, "mean_processes":avg_processes,
                 "skipped":skipped, "mean_cached_exits":avg_cached, "fresh":fresh, "detection":detection, "cold_us":cold_us, "mean_us":avg_us, "p50_us":p50,
                 "p95_us":p95, "p99_us":p99
             })
         )
     } else {
-        writeln!(
-            out,
-            "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan ({avg_cached:.1} cached exits)  |  I/O {}  |  detection {}  |  {skipped} skipped",
-            if io_enabled { "on" } else { "off" },
-            if detection { "on" } else { "off" }
-        )?;
+        if cores_only {
+            writeln!(out, "{n} warm scans  |  {cores} logical CPU counters only")?;
+        } else {
+            writeln!(
+                out,
+                "{n} warm scans  |  workers {workers}  |  {avg_processes:.1} processes/scan ({avg_cached:.1} cached exits)  |  I/O {}  |  detection {}  |  {skipped} skipped",
+                if io_enabled { "on" } else { "off" },
+                if detection { "on" } else { "off" }
+            )?;
+        }
         writeln!(
             out,
             "cold {cold_us} µs  |  mean {avg_us:.0} µs  |  p50 {p50:.0} µs  |  p95 {p95:.0} µs  |  p99 {p99:.0} µs"

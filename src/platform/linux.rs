@@ -129,7 +129,7 @@ impl Collector {
         self.workers.len() + 1
     }
 
-    pub fn sample(&mut self, thread_pid: Option<u32>) -> io::Result<Sample> {
+    pub fn sample_cpus(&mut self) -> io::Result<Sample> {
         let mut sample = Sample::default();
         let stat = fs::read_to_string("/proc/stat")?;
         let mut cpus = stat.lines().take_while(|line| line.starts_with("cpu"));
@@ -151,6 +151,11 @@ impl Collector {
                 .cores
                 .push(parse_cpu(line).ok_or_else(|| invalid("/proc/stat CPU counters"))?);
         }
+        Ok(sample)
+    }
+
+    pub fn sample(&mut self, thread_pid: Option<u32>) -> io::Result<Sample> {
+        let mut sample = self.sample_cpus()?;
         (sample.host.memory_total, sample.host.memory_used) =
             parse_memory(&fs::read_to_string("/proc/meminfo")?)
                 .ok_or_else(|| invalid("/proc/meminfo"))?;

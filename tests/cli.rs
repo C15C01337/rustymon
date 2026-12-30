@@ -404,3 +404,22 @@ fn demo_replays_spikes_and_marks_the_added_rule_on_secondary_alerts() {
             .all(|p| p[0]["assessment"]["score"].as_u64() >= p[1]["assessment"]["score"].as_u64())
     );
 }
+
+#[test]
+fn standalone_cores_skip_processes_but_recording_preserves_them_and_primes_spikes() {
+    let data = frames(&run(binary().args(["--cores", "--bench", "3", "--json"])));
+    assert_eq!(data[0]["cores_only"], true);
+    assert_eq!(data[0]["detection"], false);
+    assert_eq!(data[0]["mean_processes"], 0.0);
+    assert!(data[0]["logical_cpus"].as_u64().unwrap() > 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("cores.jsonl");
+    let start = std::time::Instant::now();
+    run(binary()
+        .args(["--once", "--spikes", "--interval", "85", "--record"])
+        .arg(&file));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(160));
+    let one: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert!(!one["processes"].as_array().unwrap().is_empty());
+    assert!(one["host"]["detection"].is_object());
+}
