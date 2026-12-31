@@ -24,7 +24,7 @@ use crossterm::{
 };
 
 use crate::{
-    capture::{Recorder, SeekPosition, Source},
+    capture::{Recorder, Source},
     cli::Args,
     model::{Frame, Key, clean},
     platform::{self, Details},
@@ -75,24 +75,18 @@ pub fn run(
     mut source: Source,
     mut recorder: Option<Recorder>,
     view: View,
-    position: Option<SeekPosition>,
 ) -> io::Result<()> {
+    let mut context = history::Context::default();
+    let position = args.position(&mut source, |frame| {
+        context.prepend(frame, args.history as usize, args.history_rows as usize)
+    })?;
     let first = source
         .next(&args.request())?
         .ok_or_else(|| io::Error::other("no data"))?;
     if let Some(writer) = &mut recorder {
         writer.append(&first)?;
     }
-    let mut app = App::new(&args, view, first);
-    for _ in 0..position.map_or(0, |p| p.prior) {
-        let previous = source.next(&args.request())?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "recording changed during seek",
-            )
-        })?;
-        app.store(previous);
-    }
+    let mut app = App::new(&args, view, first, context);
     app.start(&args, position);
     let stopping = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]

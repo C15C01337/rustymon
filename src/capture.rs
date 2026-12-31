@@ -32,17 +32,19 @@ impl Source {
         }
     }
 
-    /// Position a new replay at the beginning of the requested context.
-    /// Return how many earlier frames to load before showing the match.
+    /// Position a replay at the match. Visit it and earlier snapshots, newest
+    /// first, until the caller has enough context. Next returns the match.
     pub fn seek(
         &mut self,
         target: SeekTarget,
         ago_ms: u64,
-        history: usize,
+        visit: impl FnMut(&Frame) -> bool,
     ) -> io::Result<SeekPosition> {
         match self {
-            Self::Replay(r) if r.reader.is_none() => {
-                seek::locate(&mut r.files, target, ago_ms, history)
+            Self::Replay(r) if r.reader.is_none() && r.number == 0 && r.pending.is_none() => {
+                let (position, frame) = seek::locate(&mut r.files, target, ago_ms, visit)?;
+                r.pending = Some(Arc::new(frame));
+                Ok(position)
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -64,6 +66,7 @@ pub struct Replay {
     reader: Option<BufReader<io::Take<File>>>,
     line: Vec<u8>,
     number: u64,
+    pending: Option<Arc<Frame>>,
 }
 
 impl Replay {
@@ -86,12 +89,17 @@ impl Replay {
             reader: None,
             line: Vec::new(),
             number: 0,
+            pending: None,
         })
     }
 
     fn next(&mut self) -> io::Result<Option<Arc<Frame>>> {
+        if let Some(frame) = self.pending.take() {
+            self.number += 1;
+            return Ok(Some(frame));
+        }
         self.line.clear();
-        let n = loop {
+        loop {
             if self.reader.is_none() {
                 let Some((file, length)) = self.files.pop_front() else {
                     return if self.number == 0 {
@@ -110,100 +118,105 @@ impl Replay {
                 .take(MAX_LINE + 1)
                 .read_until(b'\n', &mut self.line)?;
             if n > 0 {
-                break n;
+                break;
             }
             self.reader = None;
-        };
+        }
         self.number += 1;
-        let invalid = |why: &str| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("recording line {}: {why}", self.number),
-            )
-        };
-        if n as u64 > MAX_LINE {
-            return Err(invalid("frame exceeds 64 MiB"));
-        }
-        let mut frame: Frame = serde_json::from_slice(&self.line)
-            .map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
-        if !matches!(frame.version, 1 | VERSION) {
-            return Err(invalid("unsupported snapshot version"));
-        }
-        frame.host.spikes.sort_unstable_by_key(|s| s.core);
-        let host = &frame.host;
-        if host.spikes.windows(2).any(|p| p[0].core == p[1].core) {
-            return Err(invalid("duplicate CPU spike"));
-        }
-        if !host.core_ids.is_empty()
-            && (host.core_ids.len() != host.cores.len()
-                || host.core_ids.windows(2).any(|v| v[0] >= v[1]))
-        {
-            return Err(invalid("invalid logical CPU identities"));
-        }
-        if host
-            .cores
-            .iter()
-            .flatten()
-            .any(|v| !(0.0..=100.0).contains(v))
-            || host.spikes.iter().any(|s| {
-                host.load(s.core) != Some(s.cpu_percent)
-                    || !(0.0..s.cpu_percent).contains(&s.previous_percent)
-            })
-        {
-            return Err(invalid("invalid logical CPU reading"));
-        }
-        for p in frame
-            .processes
-            .iter_mut()
-            .chain(frame.events.iter_mut().map(|e| &mut e.process))
-        {
-            p.name = clean(&p.name);
-            if let Some(a) = &mut p.assessment {
-                if a.findings.is_empty() || a.findings.len() > 64 {
-                    return Err(invalid("invalid number of findings"));
-                }
-                let mut total = 0_u8;
-                for f in &mut a.findings {
-                    if !(1..=100).contains(&f.score)
-                        || f.rule.len() > 40
-                        || f.reason.chars().count() > 160
-                    {
-                        return Err(invalid("invalid finding"));
-                    }
-                    f.rule = clean(&f.rule);
-                    f.reason = clean(&f.reason);
-                    total = (total + f.score).min(100);
-                }
-                if a.score != total {
-                    return Err(invalid("inconsistent risk score"));
-                }
-            }
-        }
-        for e in &frame.events {
-            if (e.kind == crate::model::EventKind::Alert) == e.new_rules.is_empty()
-                || e.new_rules.len() > e.process.findings().len()
-                || e.new_rules
-                    .iter()
-                    .any(|id| !e.process.findings().iter().any(|f| f.rule == id))
-            {
-                return Err(invalid("inconsistent alert triggers"));
-            }
-        }
-        if let Some(group) = &mut frame.thread_sample {
-            for t in &mut group.entries {
-                t.name = clean(&t.name);
-            }
-        }
-        frame.processes.sort_unstable_by_key(|p| p.pid);
-        if frame
-            .processes
-            .windows(2)
-            .any(|pair| pair[0].pid == pair[1].pid)
-        {
-            return Err(invalid("duplicate PID"));
-        }
+        let frame = decode(&self.line, &format_args!("line {}", self.number))?;
         Ok(Some(Arc::new(frame)))
     }
+}
+
+fn decode(line: &[u8], location: &dyn std::fmt::Display) -> io::Result<Frame> {
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("recording {location}: {why}"),
+        )
+    };
+    if line.len() as u64 > MAX_LINE {
+        return Err(invalid("frame exceeds 64 MiB"));
+    }
+    let mut frame: Frame =
+        serde_json::from_slice(line).map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
+    if !matches!(frame.version, 1 | VERSION) {
+        return Err(invalid("unsupported snapshot version"));
+    }
+    frame.host.spikes.sort_unstable_by_key(|s| s.core);
+    let host = &frame.host;
+    if host.spikes.windows(2).any(|p| p[0].core == p[1].core) {
+        return Err(invalid("duplicate CPU spike"));
+    }
+    if !host.core_ids.is_empty()
+        && (host.core_ids.len() != host.cores.len()
+            || host.core_ids.windows(2).any(|v| v[0] >= v[1]))
+    {
+        return Err(invalid("invalid logical CPU identities"));
+    }
+    if host
+        .cores
+        .iter()
+        .flatten()
+        .any(|v| !(0.0..=100.0).contains(v))
+        || host.spikes.iter().any(|s| {
+            host.load(s.core) != Some(s.cpu_percent)
+                || !(0.0..s.cpu_percent).contains(&s.previous_percent)
+        })
+    {
+        return Err(invalid("invalid logical CPU reading"));
+    }
+    for p in frame
+        .processes
+        .iter_mut()
+        .chain(frame.events.iter_mut().map(|e| &mut e.process))
+    {
+        p.name = clean(&p.name);
+        if let Some(a) = &mut p.assessment {
+            if a.findings.is_empty() || a.findings.len() > 64 {
+                return Err(invalid("invalid number of findings"));
+            }
+            let mut total = 0_u8;
+            for f in &mut a.findings {
+                if !(1..=100).contains(&f.score)
+                    || f.rule.len() > 40
+                    || f.reason.chars().count() > 160
+                {
+                    return Err(invalid("invalid finding"));
+                }
+                f.rule = clean(&f.rule);
+                f.reason = clean(&f.reason);
+                total = (total + f.score).min(100);
+            }
+            if a.score != total {
+                return Err(invalid("inconsistent risk score"));
+            }
+        }
+    }
+    for e in &frame.events {
+        if (e.kind == crate::model::EventKind::Alert) == e.new_rules.is_empty()
+            || e.new_rules.len() > e.process.findings().len()
+            || e.new_rules
+                .iter()
+                .any(|id| !e.process.findings().iter().any(|f| f.rule == id))
+        {
+            return Err(invalid("inconsistent alert triggers"));
+        }
+    }
+    if let Some(group) = &mut frame.thread_sample {
+        for t in &mut group.entries {
+            t.name = clean(&t.name);
+        }
+    }
+    frame.processes.sort_unstable_by_key(|p| p.pid);
+    if frame
+        .processes
+        .windows(2)
+        .any(|pair| pair[0].pid == pair[1].pid)
+    {
+        return Err(invalid("duplicate PID"));
+    }
+    Ok(frame)
 }
 
 pub enum Recorder {

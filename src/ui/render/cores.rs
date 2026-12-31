@@ -1,6 +1,10 @@
 //! Logical CPU history and the process context at the selected time.
 use super::*;
 
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 #[derive(Default)]
 struct Stats {
     last: Option<f32>,
@@ -61,17 +65,20 @@ pub(super) fn overview(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) 
     let remaining = details.right().saturating_sub(end);
     let info = if remaining >= 56 {
         format_compact!(
-            "avg {}%   peak {}%   {} spikes   ·   {} samples",
+            "avg {}%   peak {}%   {} spike{}   ·   {} sample{}",
             percent(summary.avg),
             percent(summary.peak),
             summary.spikes,
-            app.position + 1
+            plural(summary.spikes),
+            app.position + 1,
+            plural(app.position + 1)
         )
     } else if remaining >= 28 {
         format_compact!(
-            "peak {}%   {} spikes",
+            "peak {}%   {} spike{}",
             percent(summary.peak),
-            summary.spikes
+            summary.spikes,
+            plural(summary.spikes)
         )
     } else {
         format_compact!("max {}%", percent(summary.peak))
@@ -158,9 +165,11 @@ pub(super) fn overview(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) 
             bottom,
             w - 2,
             format_compact!(
-                "{} logical CPUs   ·   {}% total   ·   ▲ {spikes} spikes",
+                "{} logical CPU{}   ·   {}% total   ·   ▲ {spikes} spike{}",
                 host.cores.len(),
-                percent(host.cpu_percent)
+                plural(host.cores.len()),
+                percent(host.cpu_percent),
+                plural(spikes)
             ),
             fg(FG),
         );

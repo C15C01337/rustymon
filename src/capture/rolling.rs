@@ -352,8 +352,15 @@ mod tests {
             writer.append(&f).unwrap();
         }
         let mut source = Source::open(Some(&path), Options::default()).unwrap();
-        assert_eq!(source.seek(SeekTarget::LastSpike, 0, 4).unwrap().prior, 3);
-        for i in 7..14 {
+        let mut visited = Vec::new();
+        source
+            .seek(SeekTarget::LastSpike, 0, |frame| {
+                visited.push(frame.timestamp_ms);
+                visited.len() < 4
+            })
+            .unwrap();
+        assert_eq!(visited, [10, 9, 8, 7].map(|i| frame(i).timestamp_ms));
+        for i in 10..14 {
             let actual = source.next(&Request::default()).unwrap().unwrap();
             assert_eq!(actual.timestamp_ms, frame(i).timestamp_ms);
         }

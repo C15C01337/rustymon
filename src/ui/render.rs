@@ -610,6 +610,7 @@ mod tests {
             &Args::parse_from(["rustymon"]),
             View::default(),
             Arc::new(f),
+            Default::default(),
         )
     }
 
@@ -642,7 +643,12 @@ mod tests {
             "50",
         ]);
         let mut f = fixture(&[(1, 0)]);
-        let mut a = App::new(&args, View::default(), Arc::new(f.clone()));
+        let mut a = App::new(
+            &args,
+            View::default(),
+            Arc::new(f.clone()),
+            Default::default(),
+        );
         assert!(!screen(&mut a, 80, 24).contains("row cap"));
         for _ in 0..2 {
             f.timestamp_ms += 1500;
@@ -690,6 +696,7 @@ mod tests {
             &Args::parse_from(["rustymon"]),
             View::default(),
             frames.next().unwrap(),
+            Default::default(),
         );
         for f in frames {
             app.push(f);
@@ -753,6 +760,7 @@ mod tests {
             &Args::parse_from(["rustymon"]),
             View::default(),
             Arc::new(f),
+            Default::default(),
         );
         for tab in Tab::ALL {
             app.switch(tab);

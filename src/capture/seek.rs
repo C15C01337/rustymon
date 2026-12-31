@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, de::IgnoredAny};
 
 use super::MAX_LINE;
-use crate::model::EventKind;
+use crate::model::{EventKind, Frame};
 
 const BLOCK: u64 = 256 * 1024;
 
@@ -24,7 +24,6 @@ pub enum SeekTarget {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeekPosition {
-    pub prior: usize,
     pub newest_ms: u64,
     pub target: SeekTarget,
 }
@@ -136,23 +135,22 @@ impl ReverseLines {
         Ok(Some(start..end))
     }
 
-    fn matches(
-        &self,
+    fn read<'a>(
+        &'a self,
         file: &mut File,
         range: Range<u64>,
-        search: &mut Search,
-        scratch: &mut Vec<u8>,
-    ) -> io::Result<bool> {
+        scratch: &'a mut Vec<u8>,
+    ) -> io::Result<&'a [u8]> {
         // A frame crossing a block boundary needs a separate contiguous read.
         if range.start >= self.base && range.end <= self.base + self.block.len() as u64 {
             let start = (range.start - self.base) as usize;
             let end = (range.end - self.base) as usize;
-            return search.matches(&self.block[start..end]);
+            return Ok(&self.block[start..end]);
         }
         scratch.resize((range.end - range.start) as usize, 0);
         file.seek(SeekFrom::Start(range.start))?;
         file.read_exact(scratch)?;
-        search.matches(scratch)
+        Ok(scratch)
     }
 }
 
@@ -178,15 +176,14 @@ pub(super) fn locate(
     files: &mut VecDeque<(File, u64)>,
     target: SeekTarget,
     ago_ms: u64,
-    history: usize,
-) -> io::Result<SeekPosition> {
+    mut visit: impl FnMut(&Frame) -> bool,
+) -> io::Result<(SeekPosition, Frame)> {
     let mut search = Search {
         target,
         ago_ms,
         newest_ms: None,
     };
-    let mut first = None;
-    let mut frames = 0;
+    let mut selected = None;
     let mut scratch = Vec::new();
     'files: for (i, (file, length)) in files.iter_mut().enumerate().rev() {
         if *length == u64::MAX {
@@ -197,17 +194,23 @@ pub(super) fn locate(
         }
         let mut lines = ReverseLines::new(*length);
         while let Some(range) = lines.previous(file)? {
-            if first.is_none() && !lines.matches(file, range.clone(), &mut search, &mut scratch)? {
+            let line = lines.read(file, range.clone(), &mut scratch)?;
+            if selected.is_none() && !search.matches(line)? {
                 continue;
             }
-            first = Some((i, range.start));
-            frames += 1;
-            if frames >= history {
+            let frame = super::decode(line, &format_args!("at byte {}", range.start))?;
+            let more = visit(&frame);
+            if selected.is_none() {
+                // Save the matching frame for the next forward read. It may
+                // live in a different segment from its context.
+                selected = Some((i, range.end, frame));
+            }
+            if !more {
                 break 'files;
             }
         }
     }
-    let (index, offset) = first.ok_or_else(|| {
+    let (index, offset, frame) = selected.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             if ago_ms == 0 {
@@ -226,11 +229,13 @@ pub(super) fn locate(
         file.seek(SeekFrom::Start(start))?;
         *length -= start;
     }
-    Ok(SeekPosition {
-        prior: frames - 1,
-        newest_ms: search.newest_ms.unwrap(),
-        target,
-    })
+    Ok((
+        SeekPosition {
+            newest_ms: search.newest_ms.unwrap(),
+            target,
+        },
+        frame,
+    ))
 }
 
 #[cfg(test)]
@@ -310,11 +315,18 @@ mod tests {
     #[test]
     fn last_spike_lookup_handles_a_frame_larger_than_the_scan_block() {
         let line = |padding, hit| {
-            format!(
-                r#"{{"timestamp_ms":10,"host":{{"spikes":[{}]}},"events":[],"name":"{}"}}"#,
-                if hit { "{}" } else { "" },
-                "x".repeat(padding)
-            )
+            let mut frame = crate::model::fixture(&[(101, 0)]);
+            if hit {
+                frame.host.cores[0] = Some(99.0);
+                frame.host.spikes.push(crate::model::CoreSpike {
+                    core: 0,
+                    previous_percent: 10.0,
+                    cpu_percent: 99.0,
+                });
+            }
+            let mut obj = serde_json::to_value(frame).unwrap();
+            obj["padding"] = "x".repeat(padding).into();
+            obj.to_string()
         };
         let data = [
             line(1, false),
@@ -323,15 +335,11 @@ mod tests {
         ]
         .join("\n");
         let mut parts = VecDeque::from([(fixture(data.as_bytes()), data.len() as u64)]);
-        assert_eq!(
-            locate(&mut parts, SeekTarget::LastSpike, 0, 1)
-                .unwrap()
-                .prior,
-            0
-        );
+        let (_, frame) = locate(&mut parts, SeekTarget::LastSpike, 0, |_| false).unwrap();
+        assert_eq!(frame.host.spikes.len(), 1);
         assert_eq!(
             parts[0].0.stream_position().unwrap() as usize,
-            data.find('\n').unwrap() + 1
+            data.rfind('\n').unwrap() + 1
         );
     }
 }

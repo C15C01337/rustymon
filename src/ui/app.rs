@@ -1,4 +1,4 @@
-use super::history::Saved;
+use super::history::{Context, Saved};
 use std::{collections::VecDeque, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -105,7 +105,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(args: &Args, view: View, first: Arc<Frame>) -> Self {
+    pub fn new(args: &Args, view: View, first: Arc<Frame>, context: Context) -> Self {
         let mut app = Self {
             view,
             tab: if args.cores {
@@ -158,17 +158,25 @@ impl App {
             notice: None,
             quit: false,
         };
-        app.push(first);
+        if context.frames.is_empty() {
+            app.push(first);
+        } else {
+            for saved in &context.frames {
+                app.log_events(saved.timestamp(), saved.events());
+            }
+            app.history = context.frames;
+            app.position = app.history.len() - 1;
+            app.history_rows = context.rows;
+            app.row_limited = context.limited;
+            app.rebuild();
+        }
         app
     }
 
-    // Focus the desired row only after reading the context. A process might
-    // not exist yet in the first snapshot loaded for a seek.
+    // Resolve the initial selection once the requested snapshot and its
+    // history are available.
     pub fn start(&mut self, args: &Args, seek: Option<SeekPosition>) {
-        if let Some(SeekPosition {
-            target, newest_ms, ..
-        }) = seek
-        {
+        if let Some(SeekPosition { target, newest_ms }) = seek {
             self.paused = true;
             let choose_view = self.tab == Tab::Processes
                 && args.sort.is_none()
@@ -215,8 +223,13 @@ impl App {
                 .filter(|&ms| ms > 0)
                 .map(|ms| format!("  ·  {} before end", crate::format::span(ms)))
                 .unwrap_or_default();
+            let inspect = match self.tab {
+                Tab::Cores => "  ·  v processes",
+                Tab::Activity if self.selected_event().is_some() => "  ·  v snapshot",
+                _ => "",
+            };
             self.notice = Some(format!(
-                "Replay paused at {label}{offset}  ·  ← → step  ·  Space plays"
+                "Replay paused at {label}{offset}{inspect}  ·  ← → step  ·  Space plays"
             ));
         }
         if let Some(pid) = args.threads {
@@ -279,20 +292,22 @@ impl App {
         }
     }
 
-    // During replay startup we can retain the surrounding samples without
-    // filtering and sorting the process list again for each hidden frame.
-    pub fn store(&mut self, frame: Arc<Frame>) {
+    fn log_events(&mut self, timestamp: u64, events: &[Event]) {
         self.serial += 1;
-        for event in &frame.events {
+        for event in events {
             if self.log.len() == MAX_EVENTS {
                 self.log.pop_front();
             }
             self.log.push_back(LogEntry {
                 sequence: self.serial,
-                timestamp: frame.timestamp_ms,
+                timestamp,
                 event: event.clone(),
             });
         }
+    }
+
+    fn store(&mut self, frame: Arc<Frame>) {
+        self.log_events(frame.timestamp_ms, &frame.events);
         if !self.view.folded.is_empty() {
             self.view.folded.retain(|&k| frame.lookup(k).is_some());
         }
@@ -1027,6 +1042,7 @@ mod tests {
             &args,
             View::default(),
             Arc::new(fixture(&[(1, 0), (2, 1), (3, 1)])),
+            Context::default(),
         )
     }
 
@@ -1051,7 +1067,12 @@ mod tests {
                 "--history-rows",
                 &limit.to_string(),
             ]);
-            let mut a = App::new(&args, View::default(), Arc::new(frame.clone()));
+            let mut a = App::new(
+                &args,
+                View::default(),
+                Arc::new(frame.clone()),
+                Context::default(),
+            );
             for _ in 1..=600 {
                 frame.timestamp_ms += 500;
                 a.push(Arc::new(frame.clone()));
@@ -1063,6 +1084,59 @@ mod tests {
             assert_eq!(a.current().timestamp_ms, frame.timestamp_ms);
             a.jump_to(0);
             assert_eq!(a.retained_ms(), Some(ms));
+        }
+    }
+
+    #[test]
+    fn reverse_prefill_stops_at_the_row_limit_and_keeps_event_order() {
+        let frames: Vec<_> = (0..100)
+            .map(|i| {
+                let mut frame = fixture(&[(1, 0), (2, 1)]);
+                frame.timestamp_ms += i * 500;
+                frame.processes[1].age_secs = i / 2;
+                frame
+                    .events
+                    .push(Event::new(EventKind::Watch, frame.processes[1].clone()));
+                Arc::new(frame)
+            })
+            .collect();
+        for (count, budget, retained, visited, capped) in [
+            (100, 21, 3, 4, true),
+            (3, 50, 3, 3, false),
+            (2, 14, 2, 2, false),
+            (100, 1, 1, 1, true),
+            (100, 1000, 100, 100, false),
+        ] {
+            let args = Args::parse_from([
+                "rustymon",
+                "--history",
+                &count.to_string(),
+                "--history-rows",
+                &budget.to_string(),
+                "--events",
+            ]);
+            let mut context = Context::default();
+            let mut seen = 0;
+            for frame in frames.iter().rev() {
+                seen += 1;
+                if !context.prepend(frame, count, budget) {
+                    break;
+                }
+            }
+            assert_eq!(seen, visited);
+            let mut app = App::new(&args, View::default(), frames[99].clone(), context);
+            assert_eq!(app.history.len(), retained);
+            assert_eq!(app.history_rows, retained * 7);
+            assert_eq!(app.row_limited, capped);
+            assert_eq!(
+                app.selected_event().unwrap().timestamp,
+                frames[99].timestamp_ms
+            );
+            app.jump_to(0);
+            let oldest = &frames[100 - retained];
+            assert_eq!(app.current().processes, oldest.processes);
+            assert_eq!(app.events.len(), 1);
+            assert_eq!(app.selected_event().unwrap().timestamp, oldest.timestamp_ms);
         }
     }
 

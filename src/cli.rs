@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    capture::{Recorder, SeekTarget, Source},
+    capture::{Recorder, SeekPosition, SeekTarget, Source},
     detect::Detector,
     filter::{Filter, Watch},
     format::{age, bytes, delta, percent, points, rate, utc},
@@ -44,7 +44,20 @@ fn parse_ago(input: &str) -> Result<u64, &'static str> {
 #[command(
     version,
     about,
-    after_help = "In the TUI press ? for controls. Redirected output defaults to one snapshot.\nExamples:\n  rustymon --cores\n  rustymon --suspicious --filter 'risk>=50'\n  rustymon --spikes --count 0 --json\n  rustymon --tree --filter 'mem>64M !chrome'\n  rustymon --json --count 10 -i 250\n  rustymon --record session.jsonl\n  rustymon --replay session.jsonl --events"
+    after_help = "In the TUI press ? for controls. Redirected live output defaults to one snapshot.
+
+Examples
+  rustymon --cores
+  rustymon --suspicious --filter 'risk>=50'
+  rustymon --spikes --count 0 --json
+  rustymon --tree --filter 'mem>64M !chrome'
+  rustymon --json --count 10 -i 250
+  rustymon --history 600 --history-rows 200000
+  rustymon --record session.jsonl
+  rustymon --replay session.jsonl --events
+  rustymon --record-dir server-run --record-mib 256
+  rustymon --replay server-run --seek last-spike
+  rustymon --replay server-run --ago 3m --sort rise"
 )]
 pub struct Args {
     /// Refresh period in milliseconds (50–60000)
@@ -227,15 +240,6 @@ impl Args {
             ..View::default()
         };
         let mut source = Source::open(self.replay.as_deref(), options)?;
-        let position = if self.seek.is_some() || self.ago.is_some() {
-            Some(source.seek(
-                self.seek.unwrap_or(SeekTarget::Latest),
-                self.ago.unwrap_or(0),
-                if batch { 1 } else { self.history as usize },
-            )?)
-        } else {
-            None
-        };
         let recorder = if let Some(dir) = &self.record_dir {
             let mib = self.record_mib.unwrap_or(DEFAULT_RECORD_MIB);
             let writer = Recorder::rolling(dir, u64::from(mib) * MIB)?;
@@ -247,10 +251,28 @@ impl Args {
             self.record.as_deref().map(Recorder::create).transpose()?
         };
         if batch {
+            self.position(&mut source, |_| false)?;
             self.batch(source, recorder, &view, prime_changes)
         } else {
-            ui::run(self, source, recorder, view, position)
+            ui::run(self, source, recorder, view)
         }
+    }
+
+    pub fn position(
+        &self,
+        source: &mut Source,
+        visit: impl FnMut(&Frame) -> bool,
+    ) -> io::Result<Option<SeekPosition>> {
+        if self.seek.is_none() && self.ago.is_none() {
+            return Ok(None);
+        }
+        source
+            .seek(
+                self.seek.unwrap_or(SeekTarget::Latest),
+                self.ago.unwrap_or(0),
+                visit,
+            )
+            .map(Some)
     }
 
     fn batch(

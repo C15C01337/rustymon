@@ -1,8 +1,39 @@
 //! Most processes are idle between scans. Share equal readings between history
 //! frames while retaining exact ages (including the host's sub-second rounding).
 //! Only the current view needs a flat array of full processes.
-use crate::model::{Frame, Host, Io, Key, Process};
-use std::rc::Rc;
+use crate::model::{Event, Frame, Host, Io, Key, Process};
+use std::{collections::VecDeque, rc::Rc};
+
+/// Context loaded newest first on a seek. An earlier reading can share an
+/// unchanged process with its newer neighbor just as it can during live use.
+#[derive(Default)]
+pub struct Context {
+    pub frames: VecDeque<Saved>,
+    pub rows: usize,
+    pub limited: bool,
+}
+
+impl Context {
+    pub fn prepend(&mut self, frame: &Frame, count: usize, budget: usize) -> bool {
+        let rows = self.rows + row_count(frame, frame.processes.len());
+        self.limited = rows > budget;
+        if self.limited && !self.frames.is_empty() {
+            return false;
+        }
+        self.rows = rows;
+        self.frames
+            .push_front(Saved::capture(frame, self.frames.front()));
+        self.frames.len() < count && !self.limited
+    }
+}
+
+fn row_count(frame: &Frame, processes: usize) -> usize {
+    processes
+        + frame.events.len()
+        + frame.host.cores.len()
+        + frame.host.spikes.len()
+        + frame.thread_sample.as_ref().map_or(0, |s| s.entries.len())
+}
 
 struct Reading {
     data: Rc<Process>,
@@ -72,16 +103,12 @@ impl Saved {
         &self.metadata.host
     }
 
+    pub fn events(&self) -> &[Event] {
+        &self.metadata.events
+    }
+
     pub fn row_count(&self) -> usize {
-        self.readings.len()
-            + self.metadata.events.len()
-            + self.metadata.host.cores.len()
-            + self.metadata.host.spikes.len()
-            + self
-                .metadata
-                .thread_sample
-                .as_ref()
-                .map_or(0, |s| s.entries.len())
+        row_count(&self.metadata, self.readings.len())
     }
 
     pub fn metrics(&self, key: Key) -> Option<(Option<f32>, u64)> {
