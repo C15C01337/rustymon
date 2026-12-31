@@ -56,7 +56,8 @@ def verify(options, folder):
     for label, exe in builds.items():
         cwd = roots[label]
         for name in ["LICENSE", "README.md", "CHANGELOG.md", "docs/dashboard.png", "docs/cores.png",
-                     "docs/review.png", "examples/demo.jsonl", "examples/rules.json"]:
+                     "docs/review.png", "docs/rewind.md", "docs/rewind-incident.png",
+                     "examples/demo.jsonl", "examples/rules.json"]:
             require((source / name).read_bytes() == (cwd / name).read_bytes(), f"{label} mismatch in {name}")
         require((cwd / "notices/third-party.txt").stat().st_size > 0, f"No notices for {label}")
         info = subprocess.check_output([*exe, "--version"], cwd=cwd, text=True, timeout=60).strip()
@@ -68,6 +69,16 @@ def verify(options, folder):
         require(live[0]["processes"][0]["cpu_percent"] is not None, f"{label} missing CPU rate")
         replay = read_rows(builds["linux-x86_64"], native, "--replay", cwd / "live.jsonl", "--limit", "3")
         require(replay == live, f"{label} failed cross-platform recording round trip")
+        record = subprocess.run([*exe, "--record-dir", "history", "--record-mib", "8", "--count", "3",
+                                 "--interval", "100"], cwd=cwd, stdout=subprocess.PIPE, timeout=60, check=True)
+        require(not record.stdout, f"{label} rolling capture wrote to stdout")
+        tail = read_rows(exe, cwd, "--replay", "history", "--seek", "latest", "--limit", "2")
+        all_rows = read_rows(builds["linux-x86_64"], native, "--replay", cwd / "history", "--limit", "2")
+        require(len(all_rows) == 3 and tail == all_rows[-1:], f"{label} rolling capture round trip")
+        recorded = read_rows(exe, cwd, "--replay", "history", "--info")
+        require(len(recorded) == 1 and recorded[0]["first_ms"] == all_rows[0]["timestamp_ms"]
+                and recorded[0]["last_ms"] == tail[0]["timestamp_ms"]
+                and 0 < recorded[0]["bytes"] <= 8 * 1024 ** 2, f"{label} rolling coverage")
 
         rules = read_rows(exe, cwd, "--list-rules", "--rules", "examples/rules.json")
         require({"service-shell", "sustained-worker"} <= {r["rule"] for r in rules}, f"{label} policy")
@@ -81,11 +92,23 @@ def verify(options, folder):
         require(any(s["core"] == 6 and s["cpu_percent"] == 89 for s in spikes), f"{label} missing spike")
         require(len(alerts) == 5 and alerts[-1]["new_rules"] == ["deleted-image"], f"{label} alerts")
         require(review[-1]["processes"][0]["assessment"]["score"] == 90, f"{label} review")
-        results = (threads, spikes, alerts, review)
+        incident = read_rows(exe, cwd, *demo, "--ago", "1s", "--seek", "last-spike", "--cores")
+        require(len(incident) == 1 and incident[0]["spikes"][0]["core"] == 6, f"{label} time seek")
+        long_demo = "examples/rewind-demo.jsonl"
+        if (native / long_demo).is_file():
+            info = read_rows(exe, cwd, "--replay", long_demo, "--info")
+            require(len(info) == 1 and info[0]["span_ms"] == 300_000, f"{label} demo coverage")
+            hit = read_rows(exe, cwd, "--replay", long_demo, "--seek", "last-spike",
+                            "--sort", "rise", "--limit", "1")
+            require(len(hit) == 1 and hit[0]["timestamp_ms"] == 1786614120000
+                    and hit[0]["processes"][0]["pid"] == 4010
+                    and hit[0]["host"]["spikes"][0]["cpu_percent"] == 95, f"{label} rewind incident")
+        results = (threads, spikes, alerts, review, incident)
         if baseline is None:
             baseline = results
         require(results == baseline, f"{label} disagrees on the demo session")
-        print(f"{label} passed live capture, replay, policy, threads, spikes, alerts and review", flush=True)
+        print(f"{label} passed live and rolling capture, seek, replay, policy, threads, spikes, alerts and review",
+              flush=True)
 
     subprocess.run([sys.executable, "tools/smoke_tui.py", native / "rustymon"],
                    cwd=source, timeout=90, check=True)

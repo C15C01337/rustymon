@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tempfile
 import time
 import tomllib
 import zipfile
@@ -104,6 +105,13 @@ def package(args):
               for p in paths}
     common = {name: entry for name, entry in source.items()
               if name in {"LICENSE", "README.md", "CHANGELOG.md"} or name.startswith(("docs/", "examples/"))}
+    if args.rewind_demo:
+        # Generate in isolation so a local live recording cannot be packaged.
+        from rewind_demo import write_demo
+        with tempfile.TemporaryDirectory() as directory:
+            demo = Path(directory) / "rewind-demo.jsonl"
+            write_demo(demo)
+            common["examples/rewind-demo.jsonl"] = (demo.read_bytes(), 0o644)
     args.out.mkdir(exist_ok=True, parents=True)
     files = []
     for label, target in TARGETS.items():
@@ -129,4 +137,6 @@ if __name__ == "__main__":
     parser.add_argument("--mingw-notice", required=True, type=Path, help="MinGW-w64 copyright and license text")
     parser.add_argument("--target-dir", type=Path, default=Path("target"))
     parser.add_argument("--out", type=Path, default=Path("target/dist"))
+    parser.add_argument("--rewind-demo", action="store_true",
+                        help="include a generated five-minute synthetic trace in each binary archive")
     package(parser.parse_args())
