@@ -4,6 +4,7 @@ use std::{collections::VecDeque, sync::Arc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
+    capture::{SeekPosition, SeekTarget},
     cli::Args,
     filter::{Filter, Watch},
     model::{Event, EventKind, Frame, Key, Process, clean},
@@ -158,19 +159,78 @@ impl App {
             quit: false,
         };
         app.push(first);
+        app
+    }
+
+    // Focus the desired row only after reading the context. A process might
+    // not exist yet in the first snapshot loaded for a seek.
+    pub fn start(&mut self, args: &Args, seek: Option<SeekPosition>) {
+        if let Some(SeekPosition {
+            target, newest_ms, ..
+        }) = seek
+        {
+            self.paused = true;
+            let choose_view = self.tab == Tab::Processes
+                && args.sort.is_none()
+                && !args.reverse
+                && args.threads.is_none()
+                && args.filter.is_empty();
+            self.core_focus = None;
+            if target == SeekTarget::LastSpike {
+                self.core_focus = self
+                    .current()
+                    .host
+                    .spikes
+                    .iter()
+                    .max_by(|a, b| a.rise().total_cmp(&b.rise()))
+                    .map(|s| s.core);
+                if choose_view {
+                    self.tab = Tab::Cores;
+                }
+            }
+            let event = match target {
+                SeekTarget::LastAlert => Some(EventKind::Alert),
+                SeekTarget::LastWatch => Some(EventKind::Watch),
+                _ => None,
+            };
+            if event.is_some() && choose_view {
+                self.tab = Tab::Activity;
+            }
+            self.rebuild();
+            if let Some(kind) = event
+                && self.tab == Tab::Activity
+                && let Some(i) = self.events.iter().position(|&j| {
+                    self.log[j].sequence == self.serial && self.log[j].event.kind == kind
+                })
+            {
+                self.select(i);
+            }
+            let age = newest_ms.checked_sub(self.current().timestamp_ms);
+            let label = if target == SeekTarget::Latest && args.ago.is_some() {
+                "sample"
+            } else {
+                target.label()
+            };
+            let offset = age
+                .filter(|&ms| ms > 0)
+                .map(|ms| format!("  ·  {} before end", crate::format::span(ms)))
+                .unwrap_or_default();
+            self.notice = Some(format!(
+                "Replay paused at {label}{offset}  ·  ← → step  ·  Space plays"
+            ));
+        }
         if let Some(pid) = args.threads {
-            if let Some(index) = app
+            if let Some(index) = self
                 .rows
                 .iter()
-                .position(|r| app.current().processes[r.index].pid == pid)
+                .position(|r| self.current().processes[r.index].pid == pid)
             {
-                app.select(index);
-                app.toggle_threads();
+                self.select(index);
+                self.toggle_threads();
             } else {
-                app.notice = Some(format!("PID {pid} is not visible"));
+                self.notice = Some(format!("PID {pid} is not visible"));
             }
         }
-        app
     }
 
     pub fn current(&self) -> &Frame {
@@ -198,7 +258,6 @@ impl App {
     }
 
     pub fn push(&mut self, frame: Arc<Frame>) {
-        self.serial += 1;
         // Keep the selected activity stable when the user is looking further back.
         let anchor = if self.tab == Tab::Activity && (self.selected != 0 || self.inspect) {
             self.selected_event()
@@ -206,6 +265,24 @@ impl App {
         } else {
             None
         };
+        self.store(frame);
+        self.rebuild();
+        if let Some(anchor) = anchor {
+            if let Some(i) = self.events.iter().position(|&index| {
+                let e = &self.log[index];
+                (e.sequence, e.event.process.key(), e.event.kind) == anchor
+            }) {
+                self.selected = i;
+            } else {
+                self.inspect = false;
+            }
+        }
+    }
+
+    // During replay startup we can retain the surrounding samples without
+    // filtering and sorting the process list again for each hidden frame.
+    pub fn store(&mut self, frame: Arc<Frame>) {
+        self.serial += 1;
         for event in &frame.events {
             if self.log.len() == MAX_EVENTS {
                 self.log.pop_front();
@@ -249,17 +326,6 @@ impl App {
             }
         }
         self.row_limited |= self.history_rows > self.row_limit;
-        self.rebuild();
-        if let Some(anchor) = anchor {
-            if let Some(i) = self.events.iter().position(|&index| {
-                let e = &self.log[index];
-                (e.sequence, e.event.process.key(), e.event.kind) == anchor
-            }) {
-                self.selected = i;
-            } else {
-                self.inspect = false;
-            }
-        }
     }
 
     pub fn rebuild(&mut self) {

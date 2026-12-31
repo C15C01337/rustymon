@@ -6,11 +6,11 @@ use std::{
 };
 
 use crate::{
-    capture::{Recorder, Source},
+    capture::{Recorder, SeekTarget, Source},
     detect::Detector,
     filter::{Filter, Watch},
     format::{age, bytes, delta, percent, points, rate, utc},
-    model::{CoreSpike, Event, Frame, Host, Platform, Process, ThreadGroup},
+    model::{CoreSpike, Event, Frame, Host, MIB, Platform, Process, ThreadGroup},
     scanner::{Options, Request, Scanner, SpikeRule},
     ui,
     view::{Sort, View},
@@ -19,6 +19,26 @@ use clap::Parser;
 
 pub const DEFAULT_INTERVAL: u64 = 500;
 pub const DEFAULT_HISTORY_ROWS: u32 = 32_768;
+const DEFAULT_RECORD_MIB: u32 = 256;
+
+fn parse_ago(input: &str) -> Result<u64, &'static str> {
+    const USAGE: &str = "use a positive duration such as 500ms, 30s, 3m or 1h";
+    let split = input.find(|c: char| !c.is_ascii_digit()).ok_or(USAGE)?;
+    let (amount, unit) = input.split_at(split);
+    let scale = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return Err(USAGE),
+    };
+    amount
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .filter(|v| *v > 0)
+        .ok_or(USAGE)
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -103,9 +123,21 @@ pub struct Args {
     /// Save full snapshots (before filters) to a new JSONL file
     #[arg(long, value_name = "FILE", conflicts_with = "replay")]
     pub record: Option<PathBuf>,
-    /// Read a recording instead of inspecting this machine
-    #[arg(long, value_name = "FILE")]
+    /// Record continuously to a new rolling directory without a TUI (use --count to stop)
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["record", "replay", "bench", "list_rules", "filter", "json", "events", "spikes", "cores", "suspicious", "tree", "limit", "sort", "reverse"])]
+    pub record_dir: Option<PathBuf>,
+    /// Maximum retained JSONL size for --record-dir, in MiB (default 256)
+    #[arg(long, value_name = "MIB", requires = "record_dir", value_parser = clap::value_parser!(u32).range(1..))]
+    pub record_mib: Option<u32>,
+    /// Read one JSONL file or a rolling directory without inspecting this machine
+    #[arg(long, value_name = "PATH")]
     pub replay: Option<PathBuf>,
+    /// Open a replay paused at a matching sample. Batch output defaults to that sample only
+    #[arg(long, value_enum, requires = "replay")]
+    pub seek: Option<SeekTarget>,
+    /// Search at or before this far back from the end of a replay (e.g. 30s, 3m, 1h)
+    #[arg(long, requires = "replay", value_name = "DURATION", value_parser = parse_ago)]
+    pub ago: Option<u64>,
     /// Maximum rewind snapshots (60 at 500 ms spans about 30 s, subject to --history-rows)
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=600))]
     pub history: u16,
@@ -142,6 +174,7 @@ impl Args {
             .map_err(|s| io::Error::new(io::ErrorKind::InvalidInput, s))?;
         let batch = self.once
             || self.bench.is_some()
+            || self.record_dir.is_some()
             || self.spikes
             || self.json
             || self.instant
@@ -193,12 +226,30 @@ impl Args {
             tree: self.tree,
             ..View::default()
         };
-        let source = Source::open(self.replay.as_deref(), options)?;
-        let recorder = self.record.as_deref().map(Recorder::create).transpose()?;
+        let mut source = Source::open(self.replay.as_deref(), options)?;
+        let position = if self.seek.is_some() || self.ago.is_some() {
+            Some(source.seek(
+                self.seek.unwrap_or(SeekTarget::Latest),
+                self.ago.unwrap_or(0),
+                if batch { 1 } else { self.history as usize },
+            )?)
+        } else {
+            None
+        };
+        let recorder = if let Some(dir) = &self.record_dir {
+            let mib = self.record_mib.unwrap_or(DEFAULT_RECORD_MIB);
+            let writer = Recorder::rolling(dir, u64::from(mib) * MIB)?;
+            if io::stderr().is_terminal() {
+                eprintln!("Recording up to {mib} MiB in a new directory. Ctrl+C stops recording.");
+            }
+            Some(writer)
+        } else {
+            self.record.as_deref().map(Recorder::create).transpose()?
+        };
         if batch {
             self.batch(source, recorder, &view, prime_changes)
         } else {
-            ui::run(self, source, recorder, view)
+            ui::run(self, source, recorder, view, position)
         }
     }
 
@@ -211,9 +262,9 @@ impl Args {
     ) -> io::Result<()> {
         let replay = self.replay.is_some();
         let interval = Duration::from_millis(self.interval);
-        let count = self
-            .count
-            .unwrap_or(if replay && !self.once { 0 } else { 1 });
+        let quiet = self.record_dir.is_some();
+        let stream = !self.once && (quiet || (replay && self.seek.is_none() && self.ago.is_none()));
+        let count = self.count.unwrap_or(if stream { 0 } else { 1 });
         let mut output = BufWriter::new(io::stdout().lock());
         let mut emitted = 0;
         let req = self.request();
@@ -242,8 +293,10 @@ impl Args {
             if let Some(writer) = &mut recorder {
                 writer.append(&frame)?;
             }
-            self.print(&mut output, &frame, view)?;
-            output.flush()?;
+            if !quiet {
+                self.print(&mut output, &frame, view)?;
+                output.flush()?;
+            }
             emitted += 1;
             if count != 0 && emitted >= count {
                 break;

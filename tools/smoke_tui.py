@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import struct
@@ -55,6 +56,11 @@ class Session:
 
     def expect(self, text):
         self.until(lambda: text in self.output)
+
+    def expect_words(self, text):
+        # On a blank monochrome screen the backend moves past spaces by
+        # column instead of emitting a literal space between words.
+        self.until(lambda: text in re.sub(rb"\x1b\[\d+G", b" ", self.output))
 
 
 @contextlib.contextmanager
@@ -162,6 +168,29 @@ def check_review_and_spikes():
         tui.send(b"q")
 
 
+def check_seek():
+    demo = Path(__file__).resolve().parents[1] / "examples" / "demo.jsonl"
+    # Latest spike at or before 09:40:22.5 is on CPU 6, at 09:40:22.
+    with session("--replay", demo, "--ago", "1s", "--seek", "last-spike", "-i", "100") as tui:
+        for label in [b"PAUSED", b"CPU 06", b"09:40:22", b"rewind 22s", b"1.5s before end"]:
+            tui.expect_words(label)
+        tui.send(b"\x1b[D")
+        tui.settle(0.25)
+        tui.resize(132, 33)  # repaint the time label even for a one-digit change
+        tui.expect(b"09:40:21")
+        tui.send(b"v")
+        tui.expect(b"PROCESS")
+        tui.send(b" ")
+        tui.expect(b"END")
+        tui.send(b"q")
+    with session("--replay", demo, "--seek", "last-alert", "--history-rows", "100") as tui:
+        for label in [b"PAUSED", b"last alert", b"row cap", b"ALERT"]:
+            tui.expect_words(label)
+        tui.send(b"v")
+        tui.expect(b"back")
+        tui.send(b"q")
+
+
 def check_disconnect():
     # No controlling tty means the kernel need not send SIGHUP. A paused UI
     # must still detect that its input vanished, even with no pending redraw.
@@ -197,5 +226,6 @@ if __name__ == "__main__":
     with session("--no-mouse") as monitor:
         monitor.process.terminate()
     check_review_and_spikes()
+    check_seek()
     check_disconnect()
-    print("PTY passed (branch, watch, threads, step, resize, replay, cores, spikes, review, alerts, q, Ctrl+C, SIGTERM, disconnect)")
+    print("PTY passed (branch, watch, threads, step, resize, replay, seek, rewind, row cap, cores, spikes, review, alerts, q, Ctrl+C, SIGTERM, disconnect)")

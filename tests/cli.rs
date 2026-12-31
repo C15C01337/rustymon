@@ -453,3 +453,210 @@ fn change_rules_get_two_adjacent_rates_in_the_first_visible_sample() {
         1
     );
 }
+
+#[test]
+fn seek_selects_one_incident_and_resumes_only_when_requested() {
+    let seek = |target: &str, extras: &[&str]| {
+        frames(&run(binary()
+            .args([
+                "--replay",
+                "examples/demo.jsonl",
+                "--seek",
+                target,
+                "--json",
+            ])
+            .args(extras)))
+    };
+    let results = seek("last-alert", &[]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["timestamp_ms"], 1_786_614_017_000_u64);
+    assert_eq!(results[0]["events"][0]["new_rules"][0], "deleted-image");
+    assert_eq!(seek("last-alert", &["--count", "0"]).len(), 14);
+    let more = seek("last-watch", &["--count", "2"]);
+    assert_eq!(more.len(), 2);
+    assert_eq!(more[0]["timestamp_ms"], 1_786_614_020_000_u64);
+    assert_eq!(more[1]["timestamp_ms"], 1_786_614_020_500_u64);
+    let latest = seek("latest", &["--cores"]);
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0]["spikes"][0]["core"], 2);
+    assert_eq!(latest, seek("last-spike", &["--cores"]));
+}
+
+#[test]
+fn quiet_rolling_capture_and_seek_are_available_on_the_build_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("run");
+    let result = run(binary().arg("--record-dir").arg(&path).args([
+        "--record-mib",
+        "8",
+        "--count",
+        "3",
+        "--interval",
+        "80",
+        "--watch",
+        "pid>0",
+    ]));
+    assert!(result.stdout.is_empty());
+    let all = frames(&run(binary().arg("--replay").arg(&path).arg("--json")));
+    assert_eq!(all.len(), 3);
+    assert!(!all[0]["processes"].as_array().unwrap().is_empty());
+    let at_watch = frames(&run(binary().arg("--replay").arg(&path).args([
+        "--seek",
+        "last-watch",
+        "--json",
+    ])));
+    assert!(
+        at_watch[0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "watch")
+    );
+    let latest = frames(&run(binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--seek", "latest", "--json"])));
+    assert_eq!(latest, all[2..]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        for item in fs::read_dir(&path).unwrap() {
+            assert_eq!(
+                item.unwrap().metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+    assert!(
+        !binary()
+            .arg("--record-dir")
+            .arg(&path)
+            .arg("--once")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        frames(&run(binary().arg("--replay").arg(&path).arg("--json"))),
+        all
+    );
+}
+
+#[test]
+fn seek_handles_legacy_files_and_reports_missing_incidents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy.jsonl");
+    let line = include_str!("../examples/demo.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    let mut f: Value = serde_json::from_str(line).unwrap();
+    f["version"] = 1.into();
+    let host = f["host"].as_object_mut().unwrap();
+    host.remove("core_ids");
+    host.remove("spikes");
+    fs::write(&path, serde_json::to_string(&f).unwrap()).unwrap();
+    let sample = frames(&run(binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--seek", "latest", "--json"])));
+    assert_eq!(sample[0]["version"], 1);
+    let missing = binary()
+        .arg("--replay")
+        .arg(&path)
+        .args(["--seek", "last-spike", "--json"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("last CPU spike not found"));
+}
+
+#[test]
+fn rolling_and_seek_options_require_consistent_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("new");
+    for args in [
+        &["--seek", "last-spike"][..],
+        &["--record-mib", "5"],
+        &["--replay", "examples/demo.jsonl", "--seek", "unknown"],
+    ] {
+        assert!(
+            !binary()
+                .args(args)
+                .arg("--once")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    for args in [
+        &["--record-mib", "0"][..],
+        &["--replay", "examples/demo.jsonl"],
+        &["--filter", "cpu>1"],
+        &["--json"],
+    ] {
+        assert!(
+            !binary()
+                .arg("--record-dir")
+                .arg(&path)
+                .arg("--once")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn age_is_relative_to_recorded_end_and_can_exclude_newer_incidents() {
+    let query = |ago: &str, opts: &[&str]| {
+        binary()
+            .args([
+                "--replay",
+                "examples/demo.jsonl",
+                "--json",
+                "--ago",
+                ago,
+                "-i",
+                "50",
+            ])
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    let f = frames(&query("501ms", &[]));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0]["timestamp_ms"], 1_786_614_022_500_u64);
+    let f = frames(&query("1s", &["--seek", "last-spike"]));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0]["timestamp_ms"], 1_786_614_022_000_u64);
+    assert_eq!(f[0]["host"]["spikes"][0]["core"], 6);
+    let f = frames(&query("23500ms", &["--count", "2"]));
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0]["timestamp_ms"], 1_786_614_000_000_u64);
+    for invalid in [
+        "0s",
+        "1",
+        "30msX",
+        "1.5m",
+        "3m",
+        "1h",
+        "18446744073709551615h",
+    ] {
+        let result = query(invalid, &[]);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{invalid}"
+        );
+    }
+    let without_replay = binary().args(["--ago", "3m", "--once"]).output().unwrap();
+    assert!(!without_replay.status.success());
+}

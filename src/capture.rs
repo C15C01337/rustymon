@@ -1,5 +1,11 @@
 //! Newline-delimited snapshots. Read at most one frame into memory at a time.
+mod rolling;
+mod seek;
+
+pub use seek::{SeekPosition, SeekTarget};
+
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
@@ -21,12 +27,27 @@ pub enum Source {
 impl Source {
     pub fn open(replay: Option<&Path>, options: Options) -> io::Result<Self> {
         match replay {
-            Some(path) => Ok(Self::Replay(Replay {
-                file: BufReader::new(File::open(path)?),
-                line: String::new(),
-                number: 0,
-            })),
+            Some(path) => Ok(Self::Replay(Replay::open(path)?)),
             None => Ok(Self::Live(Box::new(Scanner::new(options)?))),
+        }
+    }
+
+    /// Position a new replay at the beginning of the requested context.
+    /// Return how many earlier frames to load before showing the match.
+    pub fn seek(
+        &mut self,
+        target: SeekTarget,
+        ago_ms: u64,
+        history: usize,
+    ) -> io::Result<SeekPosition> {
+        match self {
+            Self::Replay(r) if r.reader.is_none() => {
+                seek::locate(&mut r.files, target, ago_ms, history)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seeking needs a new replay",
+            )),
         }
     }
 
@@ -39,26 +60,60 @@ impl Source {
 }
 
 pub struct Replay {
-    file: BufReader<File>,
-    line: String,
+    files: VecDeque<(File, u64)>,
+    reader: Option<BufReader<io::Take<File>>>,
+    line: Vec<u8>,
     number: u64,
 }
 
 impl Replay {
+    fn open(path: &Path) -> io::Result<Self> {
+        let files = if path.is_dir() {
+            let mut parts = rolling::snapshot(path)?;
+            if let Some((file, end)) = parts.last_mut() {
+                // A writer can be in the middle of its final line.
+                *end = seek::complete_length(file, *end)?;
+            }
+            parts.into()
+        } else {
+            let file = File::open(path)?;
+            let meta = file.metadata()?;
+            let end = if meta.is_file() { meta.len() } else { u64::MAX };
+            VecDeque::from([(file, end)])
+        };
+        Ok(Self {
+            files,
+            reader: None,
+            line: Vec::new(),
+            number: 0,
+        })
+    }
+
     fn next(&mut self) -> io::Result<Option<Arc<Frame>>> {
         self.line.clear();
-        let n = (&mut self.file)
-            .take(MAX_LINE + 1)
-            .read_line(&mut self.line)?;
-        if n == 0 {
-            if self.number == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty recording",
-                ));
+        let n = loop {
+            if self.reader.is_none() {
+                let Some((file, length)) = self.files.pop_front() else {
+                    return if self.number == 0 {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "empty recording",
+                        ))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                self.reader = Some(BufReader::new(file.take(length)));
             }
-            return Ok(None);
-        }
+            let reader = self.reader.as_mut().unwrap();
+            let n = reader
+                .take(MAX_LINE + 1)
+                .read_until(b'\n', &mut self.line)?;
+            if n > 0 {
+                break n;
+            }
+            self.reader = None;
+        };
         self.number += 1;
         let invalid = |why: &str| {
             io::Error::new(
@@ -69,7 +124,7 @@ impl Replay {
         if n as u64 > MAX_LINE {
             return Err(invalid("frame exceeds 64 MiB"));
         }
-        let mut frame: Frame = serde_json::from_str(&self.line)
+        let mut frame: Frame = serde_json::from_slice(&self.line)
             .map_err(|e| invalid(&format!("invalid snapshot ({e})")))?;
         if !matches!(frame.version, 1 | VERSION) {
             return Err(invalid("unsupported snapshot version"));
@@ -151,24 +206,43 @@ impl Replay {
     }
 }
 
-pub struct Recorder(BufWriter<File>);
+pub enum Recorder {
+    Single(BufWriter<File>),
+    Rolling(rolling::Writer),
+}
+
+fn new_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
 
 impl Recorder {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        Ok(Self(BufWriter::with_capacity(64 * 1024, opts.open(path)?)))
+        Ok(Self::Single(BufWriter::with_capacity(
+            64 * 1024,
+            new_file(path)?,
+        )))
+    }
+
+    pub fn rolling(path: &Path, budget: u64) -> io::Result<Self> {
+        rolling::Writer::create(path, budget).map(Self::Rolling)
     }
 
     pub fn append(&mut self, frame: &Frame) -> io::Result<()> {
-        serde_json::to_writer(&mut self.0, frame)?;
-        self.0.write_all(b"\n")?;
-        self.0.flush()
+        match self {
+            Self::Single(w) => {
+                serde_json::to_writer(&mut *w, frame)?;
+                w.write_all(b"\n")?;
+                w.flush()
+            }
+            Self::Rolling(w) => w.append(frame),
+        }
     }
 }
 
