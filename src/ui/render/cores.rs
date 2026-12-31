@@ -153,7 +153,7 @@ pub(super) fn overview(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) 
             .range(..=app.position)
             .map(|f| f.host().spikes.len())
             .sum();
-        s.put(
+        let end = s.put(
             1,
             bottom,
             w - 2,
@@ -164,20 +164,8 @@ pub(super) fn overview(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) 
             ),
             fg(FG),
         );
-        if w >= 85 {
-            s.right(
-                1,
-                bottom,
-                w - 2,
-                format_compact!(
-                    "sample {}/{}   ·   scan {:.2} ms",
-                    app.position + 1,
-                    app.history.len(),
-                    frame.scan_us as f64 / 1000.0
-                ),
-                fg(DIM),
-            );
-        }
+        let (right, style) = history_status(app, w.saturating_sub(end + 3));
+        s.right(1, bottom, w - 2, right, style);
         bottom += 1;
     }
     bottom

@@ -69,6 +69,55 @@ fn heat(value: Option<f32>) -> Color {
     }
 }
 
+/// The time span matters more than the count, especially when the row
+/// budget shortens history. Don't truncate one value into a different one.
+fn history_status(app: &App, width: u16) -> (CompactString, Style) {
+    let frame = app.current();
+    let mut result = CompactString::default();
+    let mut add = |text: &str| {
+        let gap = if result.is_empty() { 0 } else { 2 };
+        if result.len() + gap + text.len() <= usize::from(width) {
+            if gap != 0 {
+                result.push_str("  ");
+            }
+            result.push_str(text);
+        }
+    };
+    let span = app
+        .retained_ms()
+        .map(crate::format::span)
+        .unwrap_or_else(|| "?".into());
+    add(&format_compact!("rewind {span}"));
+    if app.row_limited {
+        add("row cap");
+    }
+    if frame.host.skipped > 0 {
+        add(&format_compact!("{} skipped", frame.host.skipped));
+    }
+    if app.paused || app.replay || app.tab == Tab::Cores {
+        add(&format_compact!(
+            "{}/{}",
+            app.position + 1,
+            app.history.len()
+        ));
+    }
+    add(&format_compact!(
+        "scan {:.2}ms",
+        frame.scan_us as f64 / 1000.0
+    ));
+    if !app.paused && width >= 60 {
+        add(frame.platform.label());
+    }
+    (
+        result,
+        fg(if frame.host.skipped > 0 || app.row_limited {
+            AMBER
+        } else {
+            DIM
+        }),
+    )
+}
+
 struct Screen<'a>(&'a mut Buffer);
 
 impl Screen<'_> {
@@ -440,6 +489,8 @@ const HELP: &[(&str, &str)] = &[
     ("h / H", "Toggle core histories / compact dashboard"),
     ("Space", "Pause sampling or resume  ·  + faster  − slower"),
     ("← →", "Pause and step through snapshots, → at end samples"),
+    ("rewind", "Time from oldest to newest snapshot in memory"),
+    ("row cap", "--history-rows limits rewind on busy machines"),
     ("/", "Filter live  ·  Enter apply  ·  Esc cancel or clear"),
     ("Ctrl+U", "Clear the filter while editing"),
     ("w", "Watch the applied process filter / clear watch"),
@@ -577,6 +628,31 @@ mod tests {
             result.push('\n');
         }
         result
+    }
+
+    #[test]
+    fn all_views_report_the_retained_span_and_row_pressure() {
+        let args = Args::parse_from([
+            "rustymon",
+            "--history-rows",
+            "10",
+            "--replay",
+            "demo",
+            "-i",
+            "50",
+        ]);
+        let mut f = fixture(&[(1, 0)]);
+        let mut a = App::new(&args, View::default(), Arc::new(f.clone()));
+        assert!(!screen(&mut a, 80, 24).contains("row cap"));
+        for _ in 0..2 {
+            f.timestamp_ms += 1500;
+            a.push(Arc::new(f.clone()));
+        }
+        for tab in Tab::ALL {
+            a.switch(tab);
+            let text = screen(&mut a, 80, 24);
+            assert!(text.contains("rewind 1.5s  row cap"), "{tab:?} {text}");
+        }
     }
 
     #[test]

@@ -65,6 +65,22 @@ pub fn age(secs: u64) -> CompactString {
     }
 }
 
+/// Keep the half-second edge visible at the default refresh rate.
+pub fn span(ms: u64) -> CompactString {
+    if (1..1000).contains(&ms) {
+        return format_compact!("{ms}ms");
+    }
+    if ms >= 3_600_000 || ms % 1000 < 100 {
+        return age(ms / 1000);
+    }
+    let tenth = ms / 100 % 10;
+    if ms < 60_000 {
+        format_compact!("{}.{tenth}s", ms / 1000)
+    } else {
+        format_compact!("{}m{:02}.{tenth}s", ms / 60_000, ms / 1000 % 60)
+    }
+}
+
 pub fn utc(timestamp_ms: u64) -> CompactString {
     let seconds = timestamp_ms / 1000;
     format_compact!(
@@ -81,6 +97,11 @@ mod tests {
 
     #[test]
     fn human_readable_magnitudes() {
+        assert_eq!(span(0), "0s");
+        assert_eq!(span(50), "50ms");
+        assert_eq!(span(29_500), "29.5s");
+        assert_eq!(span(60_000), "1m00s");
+        assert_eq!(span(299_500), "4m59.5s");
         assert_eq!(age(86465), "1d00h");
         assert_eq!(age(3661), "1h01m");
         assert_eq!(bytes(1536), "1.5K");

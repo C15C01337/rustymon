@@ -509,21 +509,8 @@ fn status(s: &mut Screen, app: &App, w: u16, y: u16) {
         left.push_str(&app.query);
     }
 
-    let mut right = format_compact!("scan {:.2}ms", frame.scan_us as f64 / 1000.0);
-    if frame.host.skipped > 0 {
-        right = format_compact!("{} skipped  {right}", frame.host.skipped);
-    }
-    if w >= 84 && !app.paused {
-        right = format_compact!("{}   {right}", frame.platform.label());
-    }
-    if app.paused || app.replay {
-        right = format_compact!(
-            "history {}/{}  {right}",
-            app.position + 1,
-            app.history.len()
-        );
-    }
-    let rw = (right.width() as u16).min(w.saturating_sub(16));
+    let (right, style) = history_status(app, w.saturating_sub(22));
+    let rw = right.width() as u16;
     let lw = w.saturating_sub(rw + 4);
     s.put(
         1,
@@ -545,11 +532,5 @@ fn status(s: &mut Screen, app: &App, w: u16, y: u16) {
     if left.width() > lw as usize {
         s.put(lw, y, 1, "…", fg(DIM));
     }
-    s.right(
-        w - rw - 1,
-        y,
-        rw,
-        right,
-        fg(if frame.host.skipped > 0 { AMBER } else { DIM }),
-    );
+    s.right(w - rw - 1, y, rw, right, style);
 }

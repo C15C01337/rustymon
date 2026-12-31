@@ -11,9 +11,7 @@ use crate::{
     view::{Row, Sort, View},
 };
 
-// Both limits matter: high churn can fill an event log in just a few frames,
-// and the same duration of history can have wildly different costs across hosts.
-const MAX_ROWS: usize = 32_768;
+// The activity log survives snapshot eviction and has its own bound.
 const MAX_EVENTS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +67,8 @@ pub struct App {
     snapshot: Arc<Frame>,
     pub position: usize,
     history_limit: usize,
+    row_limit: usize,
+    pub row_limited: bool,
     history_rows: usize,
     serial: u64,
     pub log: VecDeque<LogEntry>,
@@ -122,6 +122,8 @@ impl App {
             snapshot: first.clone(),
             position: 0,
             history_limit: args.history as usize,
+            row_limit: args.history_rows as usize,
+            row_limited: false,
             history_rows: 0,
             serial: 0,
             log: VecDeque::new(),
@@ -186,6 +188,15 @@ impl App {
         self.position + 1 == self.history.len()
     }
 
+    /// Endpoints of the retained recording, independent of playback speed
+    /// and of where the cursor is paused. A clock step can reverse timestamps.
+    pub fn retained_ms(&self) -> Option<u64> {
+        self.history
+            .back()?
+            .timestamp()
+            .checked_sub(self.history.front()?.timestamp())
+    }
+
     pub fn push(&mut self, frame: Arc<Frame>) {
         self.serial += 1;
         // Keep the selected activity stable when the user is looking further back.
@@ -221,9 +232,14 @@ impl App {
             self.snapshot = frame;
         }
         self.step = false;
+        // Keep the explanation visible as the window fills again after a burst.
+        if self.history.len() >= self.history_limit {
+            self.row_limited = false;
+        }
         while self.history.len() > self.history_limit
-            || (self.history.len() > 1 && self.history_rows > MAX_ROWS)
+            || (self.history.len() > 1 && self.history_rows > self.row_limit)
         {
+            self.row_limited |= self.history.len() <= self.history_limit;
             let old = self.history.pop_front().unwrap();
             self.history_rows -= old.row_count();
             if self.position == 0 {
@@ -232,6 +248,7 @@ impl App {
                 self.position -= 1;
             }
         }
+        self.row_limited |= self.history_rows > self.row_limit;
         self.rebuild();
         if let Some(anchor) = anchor {
             if let Some(i) = self.events.iter().position(|&index| {
@@ -949,6 +966,53 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::empty()));
+    }
+
+    #[test]
+    fn three_hundred_tasks_share_the_budget_with_eight_cpu_rows() {
+        let pids: Vec<_> = (1..=300).map(|i| (i, 0)).collect();
+        let mut frame = fixture(&pids);
+        frame.host.cores = vec![Some(40.0); 8];
+        for (limit, count, ms, capped) in [
+            (32_768, 106, 52_500, true),
+            (200_000, 600, 299_500, false),
+            (100, 1, 0, true),
+        ] {
+            let args = Args::parse_from([
+                "rustymon",
+                "--history",
+                "600",
+                "--history-rows",
+                &limit.to_string(),
+            ]);
+            let mut a = App::new(&args, View::default(), Arc::new(frame.clone()));
+            for _ in 1..=600 {
+                frame.timestamp_ms += 500;
+                a.push(Arc::new(frame.clone()));
+            }
+            assert_eq!(a.history.len(), count);
+            assert_eq!(a.history_rows, 308 * count);
+            assert_eq!(a.retained_ms(), Some(ms));
+            assert_eq!(a.row_limited, capped);
+            assert_eq!(a.current().timestamp_ms, frame.timestamp_ms);
+            a.jump_to(0);
+            assert_eq!(a.retained_ms(), Some(ms));
+        }
+    }
+
+    #[test]
+    fn actual_times_survive_interval_changes_and_clock_reversal() {
+        let mut a = app();
+        let mut f = a.current().clone();
+        f.timestamp_ms += 110;
+        a.push(Arc::new(f.clone()));
+        f.timestamp_ms += 1199;
+        a.push(Arc::new(f.clone()));
+        a.interval_ms = 50;
+        assert_eq!(a.retained_ms(), Some(1309));
+        f.timestamp_ms -= 3000;
+        a.push(Arc::new(f));
+        assert_eq!(a.retained_ms(), None);
     }
 
     #[test]

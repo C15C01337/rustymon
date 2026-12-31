@@ -138,6 +138,7 @@ fn invalid_parameters_exit_without_writing_data() {
         ["--filter", "mem>oops"],
         ["--bench", "0"],
         ["--history", "0"],
+        ["--history-rows", "0"],
     ] {
         let result = binary().args(args).output().unwrap();
         assert!(!result.status.success());

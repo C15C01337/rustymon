@@ -18,6 +18,7 @@ use crate::{
 use clap::Parser;
 
 pub const DEFAULT_INTERVAL: u64 = 500;
+pub const DEFAULT_HISTORY_ROWS: u32 = 32_768;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -105,9 +106,12 @@ pub struct Args {
     /// Read a recording instead of inspecting this machine
     #[arg(long, value_name = "FILE")]
     pub replay: Option<PathBuf>,
-    /// Number of snapshots available for interactive rewind (subject to the row cap)
+    /// Maximum rewind snapshots (60 at 500 ms spans about 30 s, subject to --history-rows)
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=600))]
     pub history: u16,
+    /// Combined process, event, CPU, spike and thread rows in memory. Always keep the newest sample
+    #[arg(long, default_value_t = DEFAULT_HISTORY_ROWS, value_parser = clap::value_parser!(u32).range(1..))]
+    pub history_rows: u32,
     /// Use the compact TUI without continuously scrolling charts
     #[arg(long)]
     pub compact: bool,
