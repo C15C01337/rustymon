@@ -660,3 +660,78 @@ fn age_is_relative_to_recorded_end_and_can_exclude_newer_incidents() {
     let without_replay = binary().args(["--ago", "3m", "--once"]).output().unwrap();
     assert!(!without_replay.status.success());
 }
+
+#[test]
+fn recording_info_distinguishes_disk_coverage_from_tui_history() {
+    let demo = "examples/demo.jsonl";
+    let summary = run(binary().args(["--replay", demo, "--info"]));
+    let text = String::from_utf8(summary.stdout).unwrap();
+    for part in ["23.5s", "09:40:00.000 UTC", "09:40:23.500 UTC"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let result = frames(&run(binary().args(["--info", "--replay", demo, "--json"])));
+    assert_eq!(
+        result,
+        [serde_json::json!({
+            "files": 1, "bytes": fs::metadata(demo).unwrap().len(),
+            "first_ms": 1_786_614_000_000_u64,
+            "last_ms": 1_786_614_023_500_u64,
+            "span_ms": 23_500
+        })]
+    );
+    let too_old = binary()
+        .args(["--replay", demo, "--ago", "3m"])
+        .output()
+        .unwrap();
+    assert!(!too_old.status.success() && too_old.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&too_old.stderr).contains("recorded span 23.5s"));
+
+    for args in [
+        &["--info"][..],
+        &["--info", "--replay", demo, "--history", "2"],
+        &["--info", "--replay", demo, "--seek", "latest"],
+        &["--info", "--replay", demo, "--ago", "3m"],
+    ] {
+        assert!(!binary().args(args).output().unwrap().status.success());
+    }
+}
+
+#[test]
+fn recording_info_ignores_unfinished_rolling_writes_and_handles_clock_steps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = include_str!("../examples/demo.jsonl");
+    let first = input.lines().next().unwrap();
+    let last = input.lines().last().unwrap();
+    let a = tmp.path().join("rustymon-00000000000000000009.jsonl");
+    let b = tmp.path().join("rustymon-00000000000000000010.jsonl");
+    let info = || {
+        frames(&run(binary()
+            .arg("--replay")
+            .arg(tmp.path())
+            .args(["--info", "--json"])))
+    };
+    fs::write(&a, format!("{first}\n")).unwrap();
+    fs::write(&b, "{\"version\":").unwrap();
+    assert_eq!(info()[0]["span_ms"], 0);
+    fs::write(&b, format!("{last}\npartial")).unwrap();
+    fs::write(tmp.path().join("ignore.jsonl"), "unrelated data").unwrap();
+    let result = info();
+    assert_eq!(result[0]["files"], 2);
+    assert_eq!(result[0]["span_ms"], 23_500);
+    assert_eq!(result[0]["bytes"], first.len() + last.len() + 2);
+    fs::write(&a, format!("{last}\n")).unwrap();
+    fs::write(&b, format!("{first}\n")).unwrap();
+    assert!(info()[0]["span_ms"].is_null());
+    fs::write(&a, "").unwrap();
+    fs::write(&b, "partial").unwrap();
+    assert!(
+        !binary()
+            .arg("--replay")
+            .arg(tmp.path())
+            .arg("--info")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}

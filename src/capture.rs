@@ -1,4 +1,4 @@
-//! Newline-delimited snapshots. Read at most one frame into memory at a time.
+//! Stream newline-delimited snapshots, keeping replay input bounded per frame.
 mod rolling;
 mod seek;
 
@@ -18,6 +18,58 @@ use crate::{
 };
 
 const MAX_LINE: u64 = 64 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+pub struct RecordingInfo {
+    pub files: usize,
+    pub bytes: u64,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub span_ms: Option<u64>,
+}
+
+/// Use the same frozen set of files as a replay. Only the endpoints need to
+/// be read, regardless of the number of samples in between.
+pub fn recording_info(path: &Path) -> io::Result<RecordingInfo> {
+    let mut replay = Replay::open(path)?;
+    let files = replay.files.len();
+    let mut bytes = 0u64;
+    for (_, len) in &replay.files {
+        if *len == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recording info requires regular files",
+            ));
+        }
+        bytes = bytes
+            .checked_add(*len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recording size overflow"))?;
+    }
+    let (file, length) = replay
+        .files
+        .iter_mut()
+        .find(|(_, len)| *len > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "no complete samples in recording",
+            )
+        })?;
+    let first_ms = {
+        let mut line = Vec::new();
+        BufReader::new(file.take((*length).min(MAX_LINE + 1))).read_until(b'\n', &mut line)?;
+        decode(&line, &"first sample")?.timestamp_ms
+    };
+    let (end, _) = seek::locate(&mut replay.files, SeekTarget::Latest, 0, |_| false)?;
+    let last_ms = end.newest_ms;
+    Ok(RecordingInfo {
+        files,
+        bytes,
+        first_ms,
+        last_ms,
+        span_ms: last_ms.checked_sub(first_ms),
+    })
+}
 
 pub enum Source {
     Live(Box<Scanner>),

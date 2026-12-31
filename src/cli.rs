@@ -56,6 +56,7 @@ Examples
   rustymon --record session.jsonl
   rustymon --replay session.jsonl --events
   rustymon --record-dir server-run --record-mib 256
+  rustymon --replay server-run --info
   rustymon --replay server-run --seek last-spike
   rustymon --replay server-run --ago 3m --sort rise"
 )]
@@ -145,6 +146,12 @@ pub struct Args {
     /// Read one JSONL file or a rolling directory without inspecting this machine
     #[arg(long, value_name = "PATH")]
     pub replay: Option<PathBuf>,
+    /// Report recording size and time span from its endpoints, then exit
+    #[arg(long, requires = "replay", conflicts_with_all = [
+        "seek", "ago", "bench", "once", "count", "events", "spikes", "cores", "suspicious",
+        "tree", "threads", "filter", "sort", "reverse", "limit", "history", "history_rows",
+    ])]
+    pub info: bool,
     /// Open a replay paused at a matching sample. Batch output defaults to that sample only
     #[arg(long, value_enum, requires = "replay")]
     pub seek: Option<SeekTarget>,
@@ -179,6 +186,34 @@ impl Args {
     }
 
     pub fn run(self) -> io::Result<()> {
+        if self.info
+            && let Some(path) = &self.replay
+        {
+            let info = crate::capture::recording_info(path)?;
+            let mut out = io::stdout().lock();
+            if self.json {
+                serde_json::to_writer(&mut out, &info)?;
+                return writeln!(out);
+            }
+            let duration = info
+                .span_ms
+                .map(crate::format::span)
+                .unwrap_or_else(|| "unknown (clock reversed)".into());
+            writeln!(
+                out,
+                "Recorded span  {duration}    Size  {:.2} MiB    Files  {}",
+                info.bytes as f64 / MIB as f64,
+                info.files
+            )?;
+            return writeln!(
+                out,
+                "First  {}.{:03} UTC    Last  {}.{:03} UTC",
+                utc(info.first_ms),
+                info.first_ms % 1000,
+                utc(info.last_ms),
+                info.last_ms % 1000
+            );
+        }
         #[cfg(target_os = "linux")]
         let workers = usize::from(self.workers);
         #[cfg(windows)]

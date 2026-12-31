@@ -43,6 +43,7 @@ struct Search {
     target: SeekTarget,
     ago_ms: u64,
     newest_ms: Option<u64>,
+    oldest_ms: Option<u64>,
 }
 
 impl Search {
@@ -70,6 +71,7 @@ impl Search {
             )
         })?;
         let newest = *self.newest_ms.get_or_insert(marks.timestamp_ms);
+        self.oldest_ms = Some(marks.timestamp_ms);
         if newest.saturating_sub(marks.timestamp_ms) < self.ago_ms {
             return Ok(false);
         }
@@ -182,6 +184,7 @@ pub(super) fn locate(
         target,
         ago_ms,
         newest_ms: None,
+        oldest_ms: None,
     };
     let mut selected = None;
     let mut scratch = Vec::new();
@@ -211,17 +214,24 @@ pub(super) fn locate(
         }
     }
     let (index, offset, frame) = selected.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            if ago_ms == 0 {
-                format!("{} not found in recording", target.label())
-            } else {
-                format!(
-                    "no matching sample at least {} before the end of the recording",
-                    crate::format::span(ago_ms)
-                )
-            },
-        )
+        let Some((end, start)) = search.newest_ms.zip(search.oldest_ms) else {
+            return io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "no complete samples in recording",
+            );
+        };
+        let mut message = if ago_ms == 0 {
+            format!("{} not found in recording", target.label())
+        } else {
+            format!(
+                "no matching sample at least {} before the end of the recording",
+                crate::format::span(ago_ms)
+            )
+        };
+        if let Some(span) = end.checked_sub(start) {
+            message.push_str(&format!(" (recorded span {})", crate::format::span(span)));
+        }
+        io::Error::new(io::ErrorKind::NotFound, message)
     })?;
     files.drain(..index);
     for (i, (file, length)) in files.iter_mut().enumerate() {
