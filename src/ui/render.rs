@@ -196,7 +196,7 @@ pub struct HitMap {
     cpus: Vec<(Rect, u32)>,
     alerts: Vec<(Rect, usize)>,
     processes: Vec<(Rect, Key)>,
-    times: Vec<(Rect, usize, u16)>,
+    times: Vec<(Rect, usize)>,
     spikes: Vec<(Rect, usize, u32)>,
     columns: Vec<(Rect, Sort)>,
     body: Rect,
@@ -223,6 +223,7 @@ impl HitMap {
                 app.move_by(scroll);
             }
         } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            app.notice = None;
             if let Some((_, tab)) = self.tabs.iter().find(|(r, _)| r.contains(point)) {
                 app.switch(*tab);
             } else if let Some((_, index, id)) =
@@ -234,10 +235,8 @@ impl HitMap {
                 app.show_alerts(Some(*index));
             } else if let Some((_, id)) = self.cpus.iter().find(|(r, _)| r.contains(point)) {
                 app.focus_core(*id);
-            } else if let Some((rect, start, step)) =
-                self.times.iter().find(|(r, _, _)| r.contains(point))
-            {
-                app.jump_to(start + usize::from((mouse.column - rect.x) / *step));
+            } else if let Some((_, index)) = self.times.iter().find(|(r, _)| r.contains(point)) {
+                app.jump_to(*index);
             } else if let Some((_, key)) = self.processes.iter().find(|(r, _)| r.contains(point)) {
                 app.open_process(*key);
             } else if let Some((_, sort)) = self.columns.iter().find(|(r, _)| r.contains(point)) {
@@ -687,6 +686,64 @@ mod tests {
     }
 
     #[test]
+    fn long_chart_keeps_an_old_spike_clickable_and_the_current_reading_separate() {
+        let args = Args::parse_from(["rustymon", "--cores", "--history", "600"]);
+        let mut frame = fixture(&[(1, 0)]);
+        let start = frame.timestamp_ms;
+        let mut app = App::new(
+            &args,
+            View::default(),
+            Arc::new(frame.clone()),
+            Default::default(),
+        );
+        for i in 1..600 {
+            frame.timestamp_ms = start + i * 500;
+            frame.host.spikes.clear();
+            frame.host.cores[2] = Some(match i {
+                238 => {
+                    frame.host.spikes.push(crate::model::CoreSpike {
+                        core: 2,
+                        previous_percent: 42.0,
+                        cpu_percent: 95.0,
+                    });
+                    95.0
+                }
+                239 | 598 => 99.0,
+                _ => 42.0,
+            });
+            app.push(Arc::new(frame.clone()));
+        }
+        app.focus_core(2);
+        for width in [48, 80, 110, 146, 230] {
+            app.jump_to(599);
+            app.notice = Some("latest sample".into());
+            let mut buffer = Buffer::empty(Rect::new(0, 0, width, 30));
+            let hits = draw(&mut buffer, &mut app);
+            let (rect, _) = *hits.times.iter().find(|(_, index)| *index == 238).unwrap();
+            if *NO_COLOR {
+                assert!((rect.y..rect.bottom()).any(|y| buffer[(rect.x, y)].symbol() == "▲"));
+            } else {
+                assert_eq!(buffer[(rect.x, rect.bottom() - 1)].fg, CORAL);
+            }
+            assert_eq!(hits.times.last().unwrap().1, 599);
+            assert!(hits.times.windows(2).all(|v| v[0].1 < v[1].1));
+            hits.click(
+                &mut app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+            );
+            assert_eq!(app.position, 238);
+            assert!(app.paused && app.notice.is_none());
+            assert_eq!(app.current().timestamp_ms, start + 238 * 500);
+            assert!(app.current().host.spiked(2));
+        }
+    }
+
+    #[test]
     fn real_demo_renders_new_tabs_and_clicks_map_to_core_and_sample() {
         let input = include_str!("../../examples/demo.jsonl");
         let mut frames = input
@@ -715,9 +772,10 @@ mod tests {
         assert_eq!(app.core_id(), Some(id));
         let mut buffer = Buffer::empty(Rect::new(0, 0, 136, 32));
         let hits = draw(&mut buffer, &mut app);
-        let (chart, first, step) = hits.times[0];
-        hits.click(&mut app, click(chart.y, chart.x + step));
-        assert_eq!(app.position, first + 1);
+        let (chart, index) = hits.times[1];
+        assert_eq!(index, 1);
+        hits.click(&mut app, click(chart.y, chart.x));
+        assert_eq!(app.position, index);
         assert!(app.paused);
         app.jump_to(app.history.len() - 1);
         let text = screen(&mut app, 136, 32);

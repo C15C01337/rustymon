@@ -87,15 +87,24 @@ pub(super) fn overview(s: &mut Screen, app: &App, area: Rect, hit: &mut HitMap) 
     let mut chart = Rect::new(x, y + 1, details.width, details.height - 1);
     if chart.height >= 4 {
         chart.height -= 1;
-        let first =
-            (app.position + 1).saturating_sub((chart.width / charts::steps(chart.width)) as usize);
         s.put(
             x,
             chart.bottom(),
             8,
-            utc(app.history[first].timestamp()),
+            utc(app.history[0].timestamp()),
             fg(DIM),
         );
+        if chart.width >= 52 && app.position + 1 > usize::from(chart.width) {
+            let label = "spike or peak per column";
+            let len = label.len() as u16;
+            s.put(
+                x + (chart.width - len) / 2,
+                chart.bottom(),
+                len,
+                label,
+                fg(DIM),
+            );
+        }
         s.right(
             x,
             chart.bottom(),
