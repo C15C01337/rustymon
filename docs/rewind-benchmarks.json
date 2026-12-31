@@ -1,0 +1,220 @@
+{
+  "machine": "x86_64",
+  "os": "Linux",
+  "terminal": "140x32, NO_COLOR=1",
+  "demo_bytes": 58849036,
+  "demo_sha256": "6861fd63e760a9abcd131fe5bf31b11f7f712fce62e7796a401ec2e19bb64de4",
+  "cases": {
+    "current.default": {
+      "args": [
+        "--seek",
+        "latest"
+      ],
+      "samples": [
+        {
+          "open_ms": 74.27,
+          "rss_kib": 3264
+        },
+        {
+          "open_ms": 112.32,
+          "rss_kib": 3264
+        },
+        {
+          "open_ms": 154.31,
+          "rss_kib": 3268
+        },
+        {
+          "open_ms": 85.72,
+          "rss_kib": 3268
+        },
+        {
+          "open_ms": 106.63,
+          "rss_kib": 3264
+        },
+        {
+          "open_ms": 114.98,
+          "rss_kib": 3268
+        },
+        {
+          "open_ms": 82.05,
+          "rss_kib": 3268
+        }
+      ],
+      "median": {
+        "open_ms": 106.63,
+        "rss_kib": 3268
+      }
+    },
+    "current.row_cap": {
+      "args": [
+        "--seek",
+        "latest",
+        "--history",
+        "600"
+      ],
+      "samples": [
+        {
+          "open_ms": 170.06,
+          "rss_kib": 3672
+        },
+        {
+          "open_ms": 200.33,
+          "rss_kib": 3672
+        },
+        {
+          "open_ms": 220.63,
+          "rss_kib": 3672
+        },
+        {
+          "open_ms": 205.08,
+          "rss_kib": 3672
+        },
+        {
+          "open_ms": 148.59,
+          "rss_kib": 3668
+        },
+        {
+          "open_ms": 131.97,
+          "rss_kib": 3672
+        },
+        {
+          "open_ms": 161.49,
+          "rss_kib": 3668
+        }
+      ],
+      "median": {
+        "open_ms": 170.06,
+        "rss_kib": 3672
+      }
+    },
+    "current.long": {
+      "args": [
+        "--seek",
+        "latest",
+        "--history",
+        "600",
+        "--history-rows",
+        "200000"
+      ],
+      "samples": [
+        {
+          "open_ms": 764.44,
+          "rss_kib": 7944
+        },
+        {
+          "open_ms": 912.7,
+          "rss_kib": 7944
+        },
+        {
+          "open_ms": 1203.31,
+          "rss_kib": 7940
+        },
+        {
+          "open_ms": 910.89,
+          "rss_kib": 7944
+        },
+        {
+          "open_ms": 735.65,
+          "rss_kib": 7944
+        },
+        {
+          "open_ms": 985.78,
+          "rss_kib": 7940
+        },
+        {
+          "open_ms": 833.87,
+          "rss_kib": 7940
+        }
+      ],
+      "median": {
+        "open_ms": 910.89,
+        "rss_kib": 7944
+      }
+    },
+    "current.last_spike": {
+      "args": [
+        "--seek",
+        "last-spike"
+      ],
+      "samples": [
+        {
+          "open_ms": 248.66,
+          "rss_kib": 3280
+        },
+        {
+          "open_ms": 203.08,
+          "rss_kib": 3280
+        },
+        {
+          "open_ms": 236.27,
+          "rss_kib": 3276
+        },
+        {
+          "open_ms": 245.5,
+          "rss_kib": 3276
+        },
+        {
+          "open_ms": 259.82,
+          "rss_kib": 3276
+        },
+        {
+          "open_ms": 241.59,
+          "rss_kib": 3276
+        },
+        {
+          "open_ms": 247.53,
+          "rss_kib": 3280
+        }
+      ],
+      "median": {
+        "open_ms": 245.5,
+        "rss_kib": 3276
+      }
+    },
+    "comparison.row_cap": {
+      "args": [
+        "--seek",
+        "latest",
+        "--history",
+        "600"
+      ],
+      "samples": [
+        {
+          "open_ms": 708.02,
+          "rss_kib": 3764
+        },
+        {
+          "open_ms": 836.38,
+          "rss_kib": 3772
+        },
+        {
+          "open_ms": 870.66,
+          "rss_kib": 3756
+        },
+        {
+          "open_ms": 893.26,
+          "rss_kib": 3688
+        },
+        {
+          "open_ms": 1083.29,
+          "rss_kib": 3728
+        },
+        {
+          "open_ms": 842.16,
+          "rss_kib": 3780
+        },
+        {
+          "open_ms": 900.16,
+          "rss_kib": 3728
+        }
+      ],
+      "median": {
+        "open_ms": 870.66,
+        "rss_kib": 3756
+      }
+    }
+  },
+  "runs": 7,
+  "warmups": 1,
+  "changing_io": false
+}

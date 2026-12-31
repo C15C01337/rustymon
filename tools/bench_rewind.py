@@ -82,11 +82,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?", default=Path("target/release/rustymon"))
     parser.add_argument("--runs", type=int, default=5, help="timed trials per case after one warmup")
-    parser.add_argument("--compare", type=Path, help="optional earlier prototype for the capped case")
+    parser.add_argument("--compare", type=Path, help="optional earlier build with seek support for the capped case")
+    parser.add_argument("--changing-io", action="store_true", help="change 288 workers' read counters every sample")
     options = parser.parse_args()
     if options.runs < 1:
         parser.error("use at least one timed trial")
     with tempfile.TemporaryDirectory(prefix="rustymon-rewind-") as folder:
         path = Path(folder) / "rewind-demo.jsonl"
-        write_demo(path)
-        print(json.dumps(benchmark(path, options.binary, options.runs, options.compare), indent=2))
+        write_demo(path, options.changing_io)
+        result = benchmark(path, options.binary, options.runs, options.compare)
+        result["changing_io"] = options.changing_io
+        print(json.dumps(result, indent=2))

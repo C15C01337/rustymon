@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,22 @@ def extract(archive, folder):
 def require(result, message):
     if not result:
         raise RuntimeError(message)
+
+
+def check_windows_console(folder):
+    """Require exactly one x64 console executable in the Windows package."""
+    path = folder / "rustymon.exe"
+    executables = [p for p in folder.rglob("*") if p.suffix.lower() == ".exe"]
+    require(executables == [path], f"Unexpected Windows executables: {executables}")
+    data = path.read_bytes()
+    require(len(data) >= 64 and data[:2] == b"MZ", "Invalid Windows executable")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    optional = pe + 24
+    require(len(data) >= optional + 70 and data[pe:pe + 4] == b"PE\0\0", "Invalid PE header")
+    require(struct.unpack_from("<H", data, pe + 4)[0] == 0x8664 and
+            struct.unpack_from("<H", data, optional)[0] == 0x20B, "Expected Windows x64")
+    # IMAGE_SUBSYSTEM_WINDOWS_CUI is a console program.
+    require(struct.unpack_from("<H", data, optional + 68)[0] == 3, "Expected a console executable")
 
 
 def read_rows(command, cwd, *args):
@@ -51,12 +68,14 @@ def verify(options, folder):
         roots[label] = extract(archive, folder / label)
     source, native = roots["source"], roots["linux-x86_64"]
     print("All four archive hashes verified", flush=True)
+    check_windows_console(roots["windows-x86_64"])
+    print("Windows package contains one x64 console executable", flush=True)
 
     baseline = None
     for label, exe in builds.items():
         cwd = roots[label]
         for name in ["LICENSE", "README.md", "CHANGELOG.md", "docs/dashboard.png", "docs/cores.png",
-                     "docs/review.png", "docs/rewind.md", "docs/rewind-incident.png",
+                     "docs/review.png", "docs/usage.md", "docs/rewind.md", "docs/rewind-incident.png",
                      "examples/demo.jsonl", "examples/rules.json"]:
             require((source / name).read_bytes() == (cwd / name).read_bytes(), f"{label} mismatch in {name}")
         require((cwd / "notices/third-party.txt").stat().st_size > 0, f"No notices for {label}")

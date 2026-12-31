@@ -1,6 +1,21 @@
 # Changelog
 
-## [0.2.0](https://github.com/C15C01337/rustymon/tree/v0.2.0) · 2026-12-30
+## [0.3.0](https://github.com/C15C01337/rustymon/tree/v0.3.0) · 2026-12-31
+
+### Terminal history
+
+- The status line shows the time between the oldest and newest retained samples. A `row cap` warning explains when the size of the process table shortens that window.
+- Set `--history-rows` independently of `--history`. Defaults remain 60 snapshots and 32,768 rows.
+- CPU charts preserve short spikes when several samples share a column. Click the column to inspect the sample it represents.
+
+### Recording and replay
+
+- Record continuously without a terminal using `--record-dir`. The recorder rotates files within a per-session disk budget, configurable with `--record-mib` and set to 256 MiB by default.
+- Check recording size and time coverage with `--replay PATH --info`. Jump to the latest spike, alert or watch match with `--seek`, or move back from the end with `--ago`.
+- Replay now reads backwards to load the history around a selected sample. It stops when it reaches the row budget and shares unchanged process data between adjacent samples.
+- Existing single-file recordings still replay. Try the [five-minute example](docs/rewind.md) included in the binary packages.
+
+## [0.2.0](https://github.com/C15C01337/rustymon/releases/tag/v0.2.0) · 2026-12-30
 
 ### CPU investigations
 

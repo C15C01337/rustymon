@@ -12,7 +12,7 @@ SPIKE = 240
 WORKER = 4010
 
 
-def session():
+def session(changing_io=False):
     active = [
         (1, "systemd", 0), (826, "postgres", 36), (875, "redis-server", 22),
         (882, "containerd", 9), (887, "dbus-broker", 3), (1279, "sshd", 1),
@@ -32,6 +32,11 @@ def session():
         for p, (pid, _, base) in zip(rows, jobs):
             p["age_secs"] = UPTIME - pid + tick // 2
             if not base:
+                if changing_io and pid >= 6000:
+                    # Stress history storage with the same row count and CPU
+                    # readings but a different I/O counter in every snapshot.
+                    p["io_bytes"]["read"] = tick * 512
+                    p["io_bytes_per_sec"] = {"read": 1024, "write": 0}
                 continue
             cpu = round(base * (1 + 0.19 * math.sin(tick * .21 + pid)), 1)
             if pid == WORKER:
@@ -65,16 +70,18 @@ def session():
                "processes": rows, "events": events}
 
 
-def write_demo(path):
+def write_demo(path, changing_io=False):
     path.parent.mkdir(exist_ok=True, parents=True)
     with path.open("x", encoding="utf-8", newline="\n") as file:
-        for frame in session():
+        for frame in session(changing_io):
             print(json.dumps(frame, separators=(",", ":")), file=file)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, nargs="?", default=Path("target/rewind-demo.jsonl"))
-    path = parser.parse_args().path
-    write_demo(path)
+    parser.add_argument("--changing-io", action="store_true", help="change the idle workers' read counters every sample")
+    options = parser.parse_args()
+    path = options.path
+    write_demo(path, options.changing_io)
     print(f"Created {path} with 601 synthetic snapshots ({path.stat().st_size:,} bytes)")
